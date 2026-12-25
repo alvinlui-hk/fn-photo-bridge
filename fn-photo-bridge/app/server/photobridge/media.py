@@ -281,6 +281,8 @@ def pair_live_photos_in_directory(
             matched_photo = photos_by_cid[cid]
         elif e["stem_key"] in photos_by_stem:
             matched_photo = photos_by_stem[e["stem_key"]]
+        elif Path(e["filename"]).stem.lower() in photos_by_stem:
+            matched_photo = photos_by_stem[Path(e["filename"]).stem.lower()]
 
         if matched_photo and matched_photo["live_role"] == "standalone":
             parent_dir = str(Path(matched_photo["abs_path"]).parent)

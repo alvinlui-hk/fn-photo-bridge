@@ -85,7 +85,18 @@ def detect_os_and_fnos_version() -> Dict[str, Optional[str]]:
 
 
 def _read_proc_rss_bytes(pid: int) -> Optional[int]:
-    """Read exact VmRSS in bytes from Linux /proc/<pid>/status when available."""
+    """Read Linux process memory in bytes (prefers proportional Pss from smaps_rollup to avoid double-counting shared pages, falling back to VmRSS)."""
+    rollup_file = Path(f"/proc/{pid}/smaps_rollup")
+    if rollup_file.is_file():
+        try:
+            for line in rollup_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("Pss:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return int(parts[1]) * 1024
+        except OSError:
+            pass
+
     status_file = Path(f"/proc/{pid}/status")
     if status_file.is_file():
         try:
@@ -280,6 +291,8 @@ def collect_runtime_diagnostics(
 ) -> Dict[str, Any]:
     pb_rss = measure_process_rss_bytes(None)
     ic_rss = measure_process_rss_bytes(icloudpd_pid) if icloudpd_pid else 0
+    pb_mb = round(pb_rss / (1024 * 1024), 2)
+    ic_mb = round(ic_rss / (1024 * 1024), 2)
     ext_tools = detect_available_thumb_tools()
     os_info = detect_os_and_fnos_version()
     arch = normalize_cpu_arch()
@@ -300,12 +313,12 @@ def collect_runtime_diagnostics(
         "memory": {
             "photobridge_pid": os.getpid(),
             "photobridge_rss_bytes": pb_rss,
-            "photobridge_rss_mb": round(pb_rss / (1024 * 1024), 2),
+            "photobridge_rss_mb": pb_mb,
             "icloudpd_pid": icloudpd_pid,
             "icloudpd_rss_bytes": ic_rss,
-            "icloudpd_rss_mb": round(ic_rss / (1024 * 1024), 2),
+            "icloudpd_rss_mb": ic_mb,
             "total_rss_bytes": pb_rss + ic_rss,
-            "total_rss_mb": round((pb_rss + ic_rss) / (1024 * 1024), 2),
+            "total_rss_mb": round(pb_mb + ic_mb, 2),
         },
         "thumb_cache": thumb_cache_stats,
         "icloud_index": icloud_index_stats,

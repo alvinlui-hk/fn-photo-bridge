@@ -73,6 +73,10 @@ class SyncEngine:
         self._current_phase = "idle"
         self._last_sync_ts: Optional[float] = None
         self._circuit_breaker_tripped: Optional[Dict[str, Any]] = None
+        self._phase_started_mono: float = 0.0
+        self._phase_done: int = 0
+        self._phase_total: int = 0
+        self._phase_bytes: int = 0
 
         self._index_lock = threading.Lock()
         self._is_indexing_icloud = False
@@ -93,15 +97,41 @@ class SyncEngine:
         self._stop_event.set()
         self.icloud.stop_managed_daemon()
 
+    def _enter_phase(self, phase: str, total: int = 0) -> None:
+        self._current_phase = phase
+        self._phase_started_mono = time.monotonic()
+        self._phase_done = 0
+        self._phase_total = max(0, int(total))
+        self._phase_bytes = 0
+
     def runtime_state(self) -> Dict[str, Any]:
         label, pct, flow_dir = PHASE_LABELS.get(
             self._current_phase, (self._current_phase, 50, "fnos")
         )
+        done = self._phase_done if self._is_syncing else 0
+        total = self._phase_total if self._is_syncing else 0
+        p_bytes = self._phase_bytes if self._is_syncing else 0
+        rate_mbps = 0.0
+        items_per_sec = 0.0
+        if self._is_syncing and self._phase_started_mono > 0:
+            elapsed = max(0.05, time.monotonic() - self._phase_started_mono)
+            if p_bytes > 0:
+                rate_mbps = round((p_bytes / (1024 * 1024)) / elapsed, 2)
+            if done > 0:
+                items_per_sec = round(done / elapsed, 1)
+            if total > 0:
+                ratio = min(1.0, done / total)
+                pct = min(99, max(pct, int(round(pct + ratio * 10))))
         return {
             "is_syncing": self._is_syncing,
             "current_phase": self._current_phase,
             "phase_label": label,
             "phase_progress_pct": pct if self._is_syncing else 0,
+            "phase_done": done,
+            "phase_total": total,
+            "bytes_processed": p_bytes,
+            "rate_mbps": rate_mbps,
+            "items_per_sec": items_per_sec,
             "active_flow": flow_dir if self._is_syncing else "idle",
             "last_sync_epoch": self._last_sync_ts,
             "circuit_breaker": self._circuit_breaker_tripped,
@@ -144,10 +174,26 @@ class SyncEngine:
                 return {"status": "skipped", "reason": "cloudkit_not_ready"}
             cfg = self.config_mgr.load()
             icm = cfg.get("icloud_managed") or {}
+            early_backfill_done = False
+            accumulated = 0
+
+            def _on_index_batch(batch: List[Dict[str, Any]]) -> None:
+                nonlocal early_backfill_done, accumulated
+                self.db.upsert_icloud_asset_index_batch(batch)
+                accumulated += len(batch)
+                # Because indexing now streams DESCENDING (newest first), link recent Dashboard
+                # photos as soon as the first ~200 newest items land in SQLite!
+                if not early_backfill_done and accumulated >= 200:
+                    early_backfill_done = True
+                    try:
+                        self.db.backfill_unlinked_assets_from_icloud_index(max_scan=400)
+                    except Exception:
+                        pass
+
             total = self.cloudkit.fetch_lightweight_library_index(
                 include_hidden=bool(icm.get("include_hidden_album", False)),
                 include_shared=bool(icm.get("sync_shared_library", False)),
-                on_batch=self.db.upsert_icloud_asset_index_batch,
+                on_batch=_on_index_batch,
             )
             linked = self.db.backfill_unlinked_assets_from_icloud_index()
             self._last_icloud_index_ts = time.time()
@@ -360,7 +406,7 @@ class SyncEngine:
             return {"status": "busy", "message": "同步任務已在執行中"}
 
         self._is_syncing = True
-        self._current_phase = "scanning"
+        self._enter_phase("scanning")
         run_id = self.db.start_sync_run(trigger_type)
         stats = {
             "scanned_files": 0,
@@ -399,6 +445,7 @@ class SyncEngine:
             # ------------------------------------------------------------------
             roots = self._collect_scan_roots(cfg)
             scan_cache = self.db.load_asset_scan_cache()
+            self._phase_total = len(scan_cache)
             pending_deletes_by_path = self.db.get_active_pending_deletes_by_path()
             seen_paths: set[str] = set()
             seen_sha256s: set[str] = set()
@@ -458,6 +505,8 @@ class SyncEngine:
                     kind = classify_media_ext(fpath)
                     if not kind:
                         continue
+                    self._phase_done += 1
+                    self._phase_bytes += int(st.st_size)
 
                     # Anti-Zombie Quarantine: if icloudpd re-downloaded a file while it is
                     # awaiting semi-auto deletion approval, intercept and quarantine it!
@@ -542,8 +591,9 @@ class SyncEngine:
                     by_parent_dir[str(fpath.parent.resolve())].append(entry)
 
             # Pair Live Photos directory-by-directory and upsert into SQLite ledger
-            self._current_phase = "pairing_and_indexing"
+            self._enter_phase("pairing_and_indexing", total=len(by_parent_dir))
             for _, dir_entries in by_parent_dir.items():
+                self._phase_done += 1
                 stats["live_pairs_found"] += pair_live_photos_in_directory(
                     dir_entries,
                     max_mov_mb=max_mov_mb,
@@ -565,7 +615,7 @@ class SyncEngine:
             # ------------------------------------------------------------------
             # PHASE 2: Reconcile Missing Files -> Semi-Auto iCloud Delete Queue
             # ------------------------------------------------------------------
-            self._current_phase = "reconciling_deletions"
+            self._enter_phase("reconciling_deletions")
             self._reconcile_missing_assets(
                 mounted_eff_roots=mounted_eff_roots,
                 seen_paths=seen_paths,
@@ -583,12 +633,12 @@ class SyncEngine:
             # ------------------------------------------------------------------
             # PHASE 3: Enqueue & Auto-Upload New + Modified Assets to iCloud
             # ------------------------------------------------------------------
-            self._current_phase = "updating_icloud_queue"
+            self._enter_phase("updating_icloud_queue")
             stats["icloud_queued"] = self.db.sync_icloud_push_queue()
 
             if bidir_cfg.get("auto_upload_to_icloud", True) and self.cloudkit.is_ready():
-                self._current_phase = "uploading_icloud"
                 batch_sz = max(1, int(bidir_cfg.get("upload_batch_size", 15) or 15))
+                self._enter_phase("uploading_icloud", total=max(1, stats["icloud_queued"]))
                 up_res = self.run_icloud_uploads_batch(max_items=batch_sz * 4)
                 stats["icloud_uploaded"] = up_res["uploaded"]
                 for err in up_res["errors"]:
@@ -598,7 +648,7 @@ class SyncEngine:
             # PHASE 4: Pull Legacy Shared Albums & Personal Album Hardlinks
             # ------------------------------------------------------------------
             if ic_watch_root and ic_watch_root.exists():
-                self._current_phase = "pulling_shared_albums"
+                self._enter_phase("pulling_shared_albums")
                 sa_res = self.shared_albums.sync_all_enabled(ic_watch_root / "SharedAlbums")
                 stats["shared_albums_downloaded"] = int(sa_res.get("newly_downloaded", 0))
                 for err in sa_res.get("errors", []):
@@ -612,7 +662,7 @@ class SyncEngine:
                 and ic_watch_root.exists()
                 and seen_count_by_eff_root.get(str(ic_watch_root), 0) > 0
             ):
-                self._current_phase = "classifying_personal_albums"
+                self._enter_phase("classifying_personal_albums")
                 try:
                     blocked_names = self.db.get_pending_delete_filenames()
                     alb_res = self.icloud.sync_personal_albums_folders(
@@ -629,7 +679,10 @@ class SyncEngine:
             gp_cfg = cfg.get("google_oauth", {})
             gp_status = self.gphotos.connection_status()
             if gp_cfg.get("auto_upload_enabled", True) and gp_status.get("authorized"):
-                self._current_phase = "uploading_google_photos"
+                gp_pending_total = int(
+                    (self.db.get_lightweight_status_counts().get("gphotos_counts") or {}).get("pending", 0)
+                )
+                self._enter_phase("uploading_google_photos", total=gp_pending_total)
                 batch_limit = max(1, min(50, int(gp_cfg.get("upload_batch_size", 25))))
                 while True:
                     pending = self.db.list_pending_gphotos_uploads(limit=batch_limit)
@@ -642,6 +695,8 @@ class SyncEngine:
                         try:
                             tok = self.gphotos.upload_file_bytes(p, item["mime_type"])
                             uploaded_tokens.append((aid, tok, item["filename"]))
+                            self._phase_done += 1
+                            self._phase_bytes += int(item.get("file_size") or 0)
                         except Exception as exc:
                             self.db.mark_gphotos_failed(aid, str(exc))
                             warnings.append(f"Google 上傳失敗 ({item['filename']}): {exc}")
@@ -696,7 +751,7 @@ class SyncEngine:
             self.db.finish_sync_run(run_id, "error", stats, f"同步異常：{exc}")
             return {"status": "error", "run_id": run_id, "error": str(exc)}
         finally:
-            self._current_phase = "idle"
+            self._enter_phase("idle")
             self._is_syncing = False
             self._sync_lock.release()
 
@@ -888,6 +943,9 @@ class SyncEngine:
                         icloud_master_identifier=res.get("cplMaster"),
                     )
                     uploaded += 1
+                    if self._is_syncing:
+                        self._phase_done += 1
+                        self._phase_bytes += int(primary.get("file_size") or 0)
                 except Exception as exc:
                     failed += 1
                     err_str = f"{primary['filename']}: {exc}"

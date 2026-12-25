@@ -1,5 +1,5 @@
 appname                    = fn-photo-bridge
-version                    = 0.4.0
+version                    = 0.4.1
 display_name               = 相片三方同步中樞
 desc                       = 飛牛相冊 × iCloud Photos × Google Photos 全功能雙向同步中樞。支援純飛牛免 Mac 自動回推新相上 iCloud、飛牛改相新舊並存同步、飛牛刪相半自動審批移入 iCloud 最近刪除（配防誤刪熔斷與一鍵救回）、原檔+執相雙版本、共享相簿/共享圖庫及 Google Photos 雙向橋接。
 platform                   = all
@@ -15,4 +15,4 @@ service_port               = 18680
 checkport                  = true
 ctl_stop                   = true
 disable_authorization_path = false
-changelog                  = 0.4.0 次世代淺色 Bento 視覺介面與縮圖引擎登場：1) 全新預設淺色毛玻璃導航與 Bento 設計系統（支援深淺色切換）；2) 首頁「三方雲端動態流光拓撲圖」、雙色圓環統計卡與「最新入庫相片縮圖膠卷 + Lightbox 大圖預覽」；3) 四級縮圖快取服務（支援 iCloud 雲端微縮圖批次提取，跨瀏覽器直睇 HEIC/MOV）與背景輕量 iCloud 資產索引表；4) 新增實時資源／架構診斷面板及升級前自動備份保護。
+changelog                  = 0.4.1 實機審查優化版：1) 攔截舊版 ffmpeg 處理分塊 HEIC 相片並自動升級快取前綴，確保 HEIC 100% 採用完整縮圖；2) iCloud 雲端資產索引改為「最新相片優先 (DESCENDING)」+ 無 5,000 張上限游標批次極速回填，並壓低大相庫索引記憶體峰值；3) 首頁相片膠卷自動合併 Live Photo 伴隨短片免重複顯示，背景索引期間實時跳動張數並於完成後自動切換真縮圖；4) /api/status 補齊實時處理速率 (MB/s) 與進度，診斷卡改用 Linux PSS 精確對齊記憶體總和。

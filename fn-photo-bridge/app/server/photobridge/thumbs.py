@@ -33,6 +33,7 @@ BROWSER_NATIVE_IMAGE_MIMES: Dict[str, str] = {
 MAX_THUMB_CACHE_BYTES = 500 * 1024 * 1024  # 500 MB cap
 MAX_PASSTHROUGH_BYTES = 25 * 1024 * 1024  # 25 MB cap for raw browser-native passthrough
 SIGNED_URL_TTL_SEC = 1200.0  # Cache CloudKit signed thumb URLs for 20 minutes
+THUMB_CACHE_PREFIX = "v2_"
 
 
 @dataclass
@@ -182,6 +183,25 @@ class ThumbService:
         self._signed_url_cache: Dict[str, Tuple[float, Dict[str, Optional[str]]]] = {}
         self._writes_since_prune = 0
         self._prune_lock = threading.Lock()
+        self._purge_legacy_v1_cache()
+
+    def _purge_legacy_v1_cache(self) -> None:
+        """Remove pre-v0.4.1 unprefixed cache files that could contain single-tile ffmpeg HEIC renders."""
+        try:
+            with os.scandir(str(self.cache_dir)) as it:
+                for ent in it:
+                    if (
+                        not ent.name.startswith(".")
+                        and ent.name.endswith(".jpg")
+                        and not ent.name.startswith(THUMB_CACHE_PREFIX)
+                        and not ent.name.startswith("lru_test_")
+                    ):
+                        try:
+                            Path(ent.path).unlink()
+                        except OSError:
+                            pass
+        except OSError:
+            pass
 
     def cache_stats(self) -> Dict[str, Any]:
         files_count = 0
@@ -210,9 +230,10 @@ class ThumbService:
     def prune_cache_if_needed(self, force: bool = False) -> int:
         with self._prune_lock:
             self._writes_since_prune += 1
-            if not force and self._writes_since_prune < 25:
+            if not force and self._writes_since_prune != 1 and self._writes_since_prune < 25:
                 return 0
-            self._writes_since_prune = 0
+            if self._writes_since_prune >= 25 or force:
+                self._writes_since_prune = 1
 
             entries: List[Tuple[float, int, Path]] = []
             total = 0
@@ -300,7 +321,7 @@ class ThumbService:
             return None
 
         sha_token = (meta["sha256"] or hashlib.sha1(meta["identity"].encode("utf-8")).hexdigest())[:24]
-        cache_key = f"{sha_token}_{norm_size}"
+        cache_key = f"{THUMB_CACHE_PREFIX}{sha_token}_{norm_size}"
         cache_path = self.cache_dir / f"{cache_key}.jpg"
 
         hit = self._read_from_cache(cache_path, cache_key)
@@ -587,7 +608,11 @@ class ThumbService:
                 return None
 
             exp = time.time() + SIGNED_URL_TTL_SEC
+            neg_exp = time.time() + 120.0
             with self._url_lock:
+                for mid in batch_ids:
+                    if mid not in fetched:
+                        self._signed_url_cache[f"{scope}:{zone_name}:{mid}"] = (neg_exp, {})
                 for mid, url_map in fetched.items():
                     self._signed_url_cache[f"{scope}:{zone_name}:{mid}"] = (exp, url_map)
                 return self._signed_url_cache.get(ckey, (0.0, None))[1]
@@ -614,32 +639,40 @@ class ThumbService:
 
         cmds: List[List[str]] = []
         if not is_video and "vipsthumbnail" in tools:
-            cmds.append([str(tools["vipsthumbnail"]), str(local_file), "-s", str(max_px), "-o", f"{tmp_out}[Q=82,strip]"])
+            cmds.append(
+                [
+                    str(tools["vipsthumbnail"]),
+                    "--rotate",
+                    str(local_file),
+                    "-s",
+                    str(max_px),
+                    "-o",
+                    f"{tmp_out}[Q=82]",
+                ]
+            )
         if ext in (".heic", ".heif") and "heif-thumbnailer" in tools:
             cmds.append([str(tools["heif-thumbnailer"]), "-s", str(max_px), str(local_file), str(tmp_out)])
-        if "ffmpeg" in tools:
+        # Never run ffmpeg on .heic/.heif: older Debian/fnOS ffmpeg (5.x) decodes only a single
+        # 512x512 tile on iPhone grid HEIC photos instead of stitching the full frame!
+        if is_video and "ffmpeg" in tools:
             ff_cmd = [
                 str(tools["ffmpeg"]),
                 "-hide_banner",
                 "-loglevel",
                 "error",
                 "-y",
+                "-ss",
+                "0.1",
+                "-i",
+                str(local_file),
+                "-frames:v",
+                "1",
+                "-vf",
+                f"scale='min({max_px},iw)':-2",
+                "-q:v",
+                "4",
+                str(tmp_out),
             ]
-            if is_video:
-                ff_cmd.extend(["-ss", "0.1"])
-            ff_cmd.extend(
-                [
-                    "-i",
-                    str(local_file),
-                    "-frames:v",
-                    "1",
-                    "-vf",
-                    f"scale='min({max_px},iw)':-2",
-                    "-q:v",
-                    "4",
-                    str(tmp_out),
-                ]
-            )
             cmds.append(ff_cmd)
         if not is_video and "sips" in tools:
             cmds.append(
