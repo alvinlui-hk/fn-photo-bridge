@@ -395,7 +395,7 @@ class PhotoBridgeTestSuite(unittest.TestCase):
 
             with urllib.request.urlopen(f"{base_url}/api/overview", timeout=5) as r:
                 ov = json.loads(r.read().decode("utf-8"))
-                self.assertEqual(ov["version"], "0.4.0")
+                self.assertEqual(ov["version"], "0.4.1")
                 self.assertEqual(ov["stats"]["total_assets"], 1)
 
             with self.assertRaises(urllib.error.HTTPError) as ctx:

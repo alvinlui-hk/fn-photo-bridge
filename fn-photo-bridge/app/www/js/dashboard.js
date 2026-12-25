@@ -16,6 +16,20 @@ export function renderRuntimeHeaderAndTopology(rt = {}, connections = {}, badges
   const isSyncing = Boolean(rt.is_syncing);
   const activeFlow = rt.active_flow || "idle";
   const phaseLabel = rt.phase_label || (isSyncing ? rt.current_phase : "待機中");
+  const done = Number(rt.phase_done || 0);
+  const total = Number(rt.phase_total || 0);
+  const rateMbps = Number(rt.rate_mbps || 0);
+  const itemsPerSec = Number(rt.items_per_sec || 0);
+  const progParts = [];
+  if (isSyncing && done > 0) {
+    progParts.push(total > 0 ? `${done}/${total}` : `${done} 檔`);
+  }
+  if (isSyncing && rateMbps > 0) {
+    progParts.push(`${rateMbps.toFixed(1)} MB/s`);
+  } else if (isSyncing && itemsPerSec >= 1) {
+    progParts.push(`${itemsPerSec.toFixed(0)} 檔/秒`);
+  }
+  const rateSuffix = progParts.length ? ` · ${progParts.join(" · ")}` : "";
 
   // Topbar status pill & sync CTA button spinner
   const rtBadge = $("runtime-badge");
@@ -87,31 +101,31 @@ export function renderRuntimeHeaderAndTopology(rt = {}, connections = {}, badges
   if (activeFlow === "icloud_to_fnos") {
     pipeIc.setAttribute("data-dir", "forward");
     pipeGp.setAttribute("data-dir", "idle");
-    pipeIcLbl.textContent = "📥 iCloud ➔ 飛牛拉取中";
+    pipeIcLbl.textContent = `📥 iCloud ➔ 飛牛拉取中${rateSuffix}`;
     pipeGpLbl.textContent = "備份待命";
     flowPill.className = "flow-stage-pill active";
-    flowPill.textContent = phaseLabel;
+    flowPill.textContent = `${phaseLabel}${rateSuffix}`;
   } else if (activeFlow === "fnos_to_icloud") {
     pipeIc.setAttribute("data-dir", "reverse");
     pipeGp.setAttribute("data-dir", "idle");
-    pipeIcLbl.textContent = "📤 飛牛 ➔ iCloud 同步中";
+    pipeIcLbl.textContent = `📤 飛牛 ➔ iCloud 同步中${rateSuffix}`;
     pipeGpLbl.textContent = "備份待命";
     flowPill.className = "flow-stage-pill active";
-    flowPill.textContent = phaseLabel;
+    flowPill.textContent = `${phaseLabel}${rateSuffix}`;
   } else if (activeFlow === "fnos_to_google") {
     pipeIc.setAttribute("data-dir", "idle");
     pipeGp.setAttribute("data-dir", "forward");
     pipeIcLbl.textContent = "雙向就緒";
-    pipeGpLbl.textContent = "☁️ 飛牛 ➔ Google 備份中";
+    pipeGpLbl.textContent = `☁️ 飛牛 ➔ Google 備份中${rateSuffix}`;
     flowPill.className = "flow-stage-pill active";
-    flowPill.textContent = phaseLabel;
+    flowPill.textContent = `${phaseLabel}${rateSuffix}`;
   } else {
     pipeIc.setAttribute("data-dir", "idle");
     pipeGp.setAttribute("data-dir", "idle");
     pipeIcLbl.textContent = pendingDel > 0 ? `${pendingDel} 項待審批` : "雙向就緒";
     pipeGpLbl.textContent = connections.gphotos && connections.gphotos.authorized ? "自動備份就緒" : "待綁定授權";
     flowPill.className = "flow-stage-pill idle";
-    flowPill.textContent = isSyncing ? phaseLabel : "待機守護中";
+    flowPill.textContent = isSyncing ? `${phaseLabel}${rateSuffix}` : "待機守護中";
   }
 
   if (subTitle) {
@@ -142,6 +156,12 @@ export function renderRuntimeHeaderAndTopology(rt = {}, connections = {}, badges
     $("topo-ic-metric").textContent =
       ic.indexed_count > 0 ? `${ic.indexed_count.toLocaleString()} 張雲端索引` : (ic.cloudkit_ready ? "雙向直連已啟用" : "尚未建立雲端索引");
     $("topo-ic-sub").textContent = ic.apple_id ? `Apple ID: ${ic.apple_id}` : "共用 2FA Session 免重複驗證";
+
+    const diagIdxEl = $("diag-ic-index");
+    if (diagIdxEl) {
+      const idxCnt = Number(ic.indexed_count || 0).toLocaleString();
+      diagIdxEl.textContent = rt.is_indexing_icloud ? `背景索引中 (${idxCnt} 張)...` : `${idxCnt} 張`;
+    }
   }
 
   if (connections.fnos) {
@@ -230,14 +250,15 @@ function renderRecentFilmstrip(assets) {
 
   const lbSlides = assets.map((a) => {
     const id = Number(a.id);
+    const ckTag = a.icloud_master_id ? "&ck=1" : "";
     const dur = a.media_kind === "video" ? fmtDuration(a.mov_duration_sec) : "";
     const isLive = a.live_role === "primary_photo" || a.live_role === "live_video";
     const badges = [];
     if (isLive) badges.push(`<span class="badge info">LIVE</span>`);
     if (dur) badges.push(`<span class="badge">▶ ${esc(dur)}</span>`);
     return {
-      smUrl: `api/media/thumb?asset_id=${id}&size=sm`,
-      lgUrl: `api/media/thumb?asset_id=${id}&size=lg`,
+      smUrl: `api/media/thumb?asset_id=${id}&size=sm${ckTag}`,
+      lgUrl: `api/media/thumb?asset_id=${id}&size=lg${ckTag}`,
       filename: a.filename,
       badgesHtml: badges.join(""),
       metaText: `${originShortLabel(a.origin_source)} · ${fmtBytes(a.file_size)} · ${a.rel_path || ""}`,
@@ -247,6 +268,7 @@ function renderRecentFilmstrip(assets) {
   wrap.innerHTML = assets
     .map((a, idx) => {
       const id = Number(a.id);
+      const ckTag = a.icloud_master_id ? "&ck=1" : "";
       const isLive = a.live_role === "primary_photo" || a.live_role === "live_video";
       const dur = a.media_kind === "video" ? fmtDuration(a.mov_duration_sec) : "";
       let leftBadge = "";
@@ -273,7 +295,7 @@ function renderRecentFilmstrip(assets) {
           : "";
 
       return `<div class="photo-card" data-idx="${idx}" title="${esc(a.rel_path || a.filename)}">
-        <img src="api/media/thumb?asset_id=${id}&size=sm" alt="${esc(a.filename)}" loading="lazy" />
+        <img src="api/media/thumb?asset_id=${id}&size=sm${ckTag}" alt="${esc(a.filename)}" loading="lazy" />
         <div class="photo-top-badges">
           <div>${leftBadge}</div>
           <div class="sync-dots" title="藍點=iCloud 已同步 · 綠點=Google 已備份">

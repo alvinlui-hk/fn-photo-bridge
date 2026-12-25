@@ -1746,7 +1746,7 @@ class LedgerDB:
                            origin_source, gphotos_status, icloud_status, icloud_master_id,
                            revision_count, updated_at
                     FROM media_assets
-                    WHERE is_missing = 0
+                    WHERE is_missing = 0 AND live_role != 'live_video'
                     ORDER BY updated_at DESC, id DESC
                     LIMIT 30
                     """
@@ -1886,149 +1886,208 @@ class LedgerDB:
         zone_name: str = "PrimarySync",
     ) -> Optional[Dict[str, Any]]:
         """Resolve (cpl_asset_id, cpl_master_id, zone_name, scope) from icloud_asset_index for thumbnails."""
+        with self.read_conn() as conn:
+            return self._resolve_cloudkit_master_with_conn(
+                conn,
+                filename=filename,
+                file_size=file_size,
+                mtime_ns=mtime_ns,
+                known_master_id=known_master_id,
+                known_asset_id=known_asset_id,
+                zone_name=zone_name,
+            )
+
+    @staticmethod
+    def _resolve_cloudkit_master_with_conn(
+        conn: sqlite3.Connection,
+        *,
+        filename: str,
+        file_size: int = 0,
+        mtime_ns: Optional[int] = None,
+        known_master_id: Optional[str] = None,
+        known_asset_id: Optional[str] = None,
+        zone_name: str = "PrimarySync",
+    ) -> Optional[Dict[str, Any]]:
         if known_master_id:
             resolved_scope = "private"
             if zone_name and zone_name != "PrimarySync":
-                with self.read_conn() as conn:
-                    srow = conn.execute(
-                        "SELECT scope FROM icloud_asset_index WHERE cpl_master_id = ? LIMIT 1",
-                        (known_master_id,),
-                    ).fetchone()
-                    if srow and srow["scope"]:
-                        resolved_scope = str(srow["scope"])
+                srow = conn.execute(
+                    "SELECT scope FROM icloud_asset_index WHERE cpl_master_id = ? LIMIT 1",
+                    (known_master_id,),
+                ).fetchone()
+                if srow and srow["scope"]:
+                    resolved_scope = str(srow["scope"])
             return {
                 "cpl_asset_id": known_asset_id,
                 "cpl_master_id": known_master_id,
                 "zone_name": zone_name or "PrimarySync",
                 "scope": resolved_scope,
             }
-        with self.read_conn() as conn:
-            if known_asset_id:
-                by_id = conn.execute(
-                    "SELECT cpl_asset_id, cpl_master_id, zone_name, scope FROM icloud_asset_index WHERE cpl_asset_id = ?",
-                    (known_asset_id,),
-                ).fetchone()
-                if by_id:
-                    return dict(by_id)
+        if known_asset_id:
+            by_id = conn.execute(
+                "SELECT cpl_asset_id, cpl_master_id, zone_name, scope FROM icloud_asset_index WHERE cpl_asset_id = ?",
+                (known_asset_id,),
+            ).fetchone()
+            if by_id:
+                return dict(by_id)
 
-            fname_low = (filename or "").strip().lower()
-            if not fname_low:
-                return None
-
-            # Build candidate lookup names (exact, size-dedup stripped IMG_0001-12345.heic, -adjusted stem)
-            p = Path(fname_low)
-            stem = p.stem
-            ext = p.suffix
-            exact_names = {fname_low}
-            if "-" in stem:
-                left, right = stem.rsplit("-", 1)
-                if right.isdigit() and (not file_size or int(right) == int(file_size)):
-                    exact_names.add(f"{left}{ext}")
-            stem_match: Optional[str] = None
-            if stem.endswith("-adjusted"):
-                stem_match = stem[: -len("-adjusted")]
-            elif stem.endswith("_hevc"):
-                stem_match = stem[: -len("_hevc")]
-
-            placeholders = ",".join("?" for _ in exact_names)
-            params: List[Any] = list(exact_names) + list(exact_names)
-            rows = conn.execute(
-                f"""
-                SELECT cpl_asset_id, cpl_master_id, zone_name, scope, asset_date_ms, filename_ascii_lower
-                FROM icloud_asset_index
-                WHERE filename_ascii_lower IN ({placeholders})
-                   OR filename_unicode_lower IN ({placeholders})
-                """,
-                params,
-            ).fetchall()
-
-            if not rows and stem_match:
-                like_pat = f"{stem_match}.%"
-                rows = conn.execute(
-                    """
-                    SELECT cpl_asset_id, cpl_master_id, zone_name, scope, asset_date_ms, filename_ascii_lower
-                    FROM icloud_asset_index
-                    WHERE filename_ascii_lower LIKE ? OR filename_unicode_lower LIKE ?
-                    LIMIT 25
-                    """,
-                    (like_pat, like_pat),
-                ).fetchall()
-
-            if not rows:
-                return None
-            if len(rows) == 1:
-                return dict(rows[0])
-
-            # Disambiguate multiple same-named photos across months/years by capture timestamp (icloudpd sets mtime == assetDate)
-            if mtime_ns and int(mtime_ns) > 0:
-                mtime_sec = int(mtime_ns) / 1_000_000_000.0
-                scored = []
-                for r in rows:
-                    ams = r["asset_date_ms"]
-                    if isinstance(ams, (int, float)):
-                        diff = abs((ams / 1000.0) - mtime_sec)
-                        if diff <= 15.0:
-                            scored.append((diff, dict(r)))
-                if len(scored) == 1:
-                    return scored[0][1]
-                if scored:
-                    scored.sort(key=lambda x: x[0])
-                    if scored[0][0] + 1.0 < scored[1][0]:
-                        return scored[0][1]
+        fname_low = (filename or "").strip().lower()
+        if not fname_low:
             return None
 
-    def backfill_unlinked_assets_from_icloud_index(self) -> int:
-        """Link local iCloud photos missing icloud_master_id using icloud_asset_index."""
-        with self.read_conn() as conn:
-            unlinked = conn.execute(
-                """
-                SELECT id, filename, file_size, mtime_ns, live_role, icloud_local_id, icloud_zone_name
-                FROM media_assets
-                WHERE icloud_master_id IS NULL
-                  AND live_role != 'live_video'
-                  AND (origin_source = 'icloud' OR icloud_status IN ('synced', 'pending_delete_approval', 'deleted_icloud'))
-                LIMIT 5000
-                """
-            ).fetchall()
-        if not unlinked:
-            return 0
+        # Build candidate lookup names (exact, size-dedup stripped IMG_0001-12345.heic, -adjusted stem)
+        p = Path(fname_low)
+        stem = p.stem
+        ext = p.suffix
+        exact_names = {fname_low}
+        if "-" in stem:
+            left, right = stem.rsplit("-", 1)
+            if right.isdigit() and (not file_size or int(right) == int(file_size)):
+                exact_names.add(f"{left}{ext}")
+        stem_match: Optional[str] = None
+        if stem.endswith("-adjusted"):
+            stem_match = stem[: -len("-adjusted")]
+        elif stem.endswith("_hevc"):
+            stem_match = stem[: -len("_hevc")]
 
-        updates: List[tuple[Optional[str], str, str, str, int]] = []
-        now = utc_now_iso()
-        for row in unlinked:
-            matched = self.resolve_cloudkit_master_for_local_item(
-                filename=row["filename"],
-                file_size=int(row["file_size"] or 0),
-                mtime_ns=int(row["mtime_ns"] or 0),
-                known_asset_id=row["icloud_local_id"],
-                zone_name=row["icloud_zone_name"] or "PrimarySync",
-            )
-            if matched and matched.get("cpl_master_id"):
-                updates.append(
-                    (
-                        matched.get("cpl_asset_id"),
-                        str(matched["cpl_master_id"]),
-                        str(matched.get("zone_name") or row["icloud_zone_name"] or "PrimarySync"),
-                        now,
-                        int(row["id"]),
-                    )
-                )
-        if not updates:
-            return 0
+        placeholders = ",".join("?" for _ in exact_names)
+        params: List[Any] = list(exact_names) + list(exact_names)
+        rows = conn.execute(
+            f"""
+            SELECT cpl_asset_id, cpl_master_id, zone_name, scope, asset_date_ms, filename_ascii_lower
+            FROM icloud_asset_index
+            WHERE filename_ascii_lower IN ({placeholders})
+               OR filename_unicode_lower IN ({placeholders})
+            """,
+            params,
+        ).fetchall()
 
-        with self.write_tx() as conn:
-            conn.executemany(
+        if not rows and stem_match:
+            like_pat = f"{stem_match}.%"
+            rows = conn.execute(
                 """
-                UPDATE media_assets
-                SET icloud_local_id = COALESCE(icloud_local_id, ?),
-                    icloud_master_id = ?,
-                    icloud_zone_name = ?
-                WHERE id = ?
+                SELECT cpl_asset_id, cpl_master_id, zone_name, scope, asset_date_ms, filename_ascii_lower
+                FROM icloud_asset_index
+                WHERE filename_ascii_lower LIKE ? OR filename_unicode_lower LIKE ?
+                LIMIT 25
                 """,
-                [(u[0], u[1], u[2], u[4]) for u in updates],
-            )
-            # Also enrich any active icloud_delete_queue rows lacking cpl_master_id
-            conn.execute(
+                (like_pat, like_pat),
+            ).fetchall()
+
+        if not rows:
+            return None
+        if len(rows) == 1:
+            return dict(rows[0])
+
+        # Disambiguate multiple same-named photos across months/years by capture timestamp (icloudpd sets mtime == assetDate)
+        if mtime_ns and int(mtime_ns) > 0:
+            mtime_sec = int(mtime_ns) / 1_000_000_000.0
+            scored = []
+            for r in rows:
+                ams = r["asset_date_ms"]
+                if isinstance(ams, (int, float)):
+                    diff = abs((ams / 1000.0) - mtime_sec)
+                    if diff <= 15.0:
+                        scored.append((diff, dict(r)))
+            if len(scored) == 1:
+                return scored[0][1]
+            if scored:
+                scored.sort(key=lambda x: x[0])
+                if scored[0][0] + 1.0 < scored[1][0]:
+                    return scored[0][1]
+        return None
+
+    def backfill_unlinked_assets_from_icloud_index(self, max_scan: Optional[int] = None) -> int:
+        """
+        Link local iCloud photos missing icloud_master_id using icloud_asset_index.
+        Uses a single read connection and cursor pagination (DESC from newest ID) so libraries
+        of 100k+ photos never truncate at 5,000 items or hammer SQLite connection setup.
+        """
+        total_updated = 0
+        cursor_id: Optional[int] = None
+        scanned = 0
+        batch_sz = 2000
+
+        while True:
+            if max_scan is not None and scanned >= max_scan:
+                break
+            step_limit = min(batch_sz, max_scan - scanned) if max_scan is not None else batch_sz
+            updates: List[tuple[Optional[str], str, str, int]] = []
+
+            with self.read_conn() as conn:
+                if cursor_id is None:
+                    unlinked = conn.execute(
+                        """
+                        SELECT id, filename, file_size, mtime_ns, live_role, icloud_local_id, icloud_zone_name
+                        FROM media_assets
+                        WHERE icloud_master_id IS NULL
+                          AND live_role != 'live_video'
+                          AND (origin_source = 'icloud' OR icloud_status IN ('synced', 'pending_delete_approval', 'deleted_icloud'))
+                        ORDER BY id DESC
+                        LIMIT ?
+                        """,
+                        (step_limit,),
+                    ).fetchall()
+                else:
+                    unlinked = conn.execute(
+                        """
+                        SELECT id, filename, file_size, mtime_ns, live_role, icloud_local_id, icloud_zone_name
+                        FROM media_assets
+                        WHERE id < ?
+                          AND icloud_master_id IS NULL
+                          AND live_role != 'live_video'
+                          AND (origin_source = 'icloud' OR icloud_status IN ('synced', 'pending_delete_approval', 'deleted_icloud'))
+                        ORDER BY id DESC
+                        LIMIT ?
+                        """,
+                        (cursor_id, step_limit),
+                    ).fetchall()
+
+                if not unlinked:
+                    break
+
+                scanned += len(unlinked)
+                cursor_id = int(unlinked[-1]["id"])
+
+                for row in unlinked:
+                    matched = self._resolve_cloudkit_master_with_conn(
+                        conn,
+                        filename=row["filename"],
+                        file_size=int(row["file_size"] or 0),
+                        mtime_ns=int(row["mtime_ns"] or 0),
+                        known_asset_id=row["icloud_local_id"],
+                        zone_name=row["icloud_zone_name"] or "PrimarySync",
+                    )
+                    if matched and matched.get("cpl_master_id"):
+                        updates.append(
+                            (
+                                matched.get("cpl_asset_id"),
+                                str(matched["cpl_master_id"]),
+                                str(matched.get("zone_name") or row["icloud_zone_name"] or "PrimarySync"),
+                                int(row["id"]),
+                            )
+                        )
+
+            if updates:
+                with self.write_tx() as wconn:
+                    wconn.executemany(
+                        """
+                        UPDATE media_assets
+                        SET icloud_local_id = COALESCE(icloud_local_id, ?),
+                            icloud_master_id = ?,
+                            icloud_zone_name = ?
+                        WHERE id = ?
+                        """,
+                        updates,
+                    )
+                total_updated += len(updates)
+
+            if len(unlinked) < step_limit:
+                break
+
+        # Always enrich any active icloud_delete_queue rows lacking cpl_master_id
+        with self.write_tx() as wconn:
+            wconn.execute(
                 """
                 UPDATE icloud_delete_queue
                 SET cpl_asset_id = COALESCE(icloud_delete_queue.cpl_asset_id, (
@@ -2040,4 +2099,39 @@ class LedgerDB:
                 WHERE cpl_master_id IS NULL
                 """
             )
-        return len(updates)
+            # Direct fallback resolution for delete queue rows whose media_assets row had not been linked
+            unresolved_dels = wconn.execute(
+                """
+                SELECT del_id, filename, file_size, mtime_ns, cpl_asset_id, icloud_zone_name
+                FROM icloud_delete_queue
+                WHERE cpl_master_id IS NULL
+                LIMIT 500
+                """
+            ).fetchall()
+            for drow in unresolved_dels:
+                m_del = self._resolve_cloudkit_master_with_conn(
+                    wconn,
+                    filename=drow["filename"],
+                    file_size=int(drow["file_size"] or 0),
+                    mtime_ns=int(drow["mtime_ns"] or 0),
+                    known_asset_id=drow["cpl_asset_id"],
+                    zone_name=drow["icloud_zone_name"] or "PrimarySync",
+                )
+                if m_del and m_del.get("cpl_master_id"):
+                    wconn.execute(
+                        """
+                        UPDATE icloud_delete_queue
+                        SET cpl_asset_id = COALESCE(cpl_asset_id, ?),
+                            cpl_master_id = ?,
+                            icloud_zone_name = COALESCE(?, icloud_zone_name)
+                        WHERE del_id = ?
+                        """,
+                        (
+                            m_del.get("cpl_asset_id"),
+                            str(m_del["cpl_master_id"]),
+                            m_del.get("zone_name"),
+                            int(drow["del_id"]),
+                        ),
+                    )
+        return total_updated
+

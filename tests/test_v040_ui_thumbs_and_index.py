@@ -785,9 +785,12 @@ class V040BentoThumbsAndIndexSuite(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"{base_http}/api/status", timeout=5) as resp:
                 st = json.loads(resp.read().decode("utf-8"))
-            self.assertEqual(st["version"], "0.4.0")
-            self.assertEqual(__version__, "0.4.0")
+            self.assertEqual(st["version"], "0.4.1")
+            self.assertEqual(__version__, "0.4.1")
             self.assertIn("active_flow", st["runtime"])
+            self.assertIn("rate_mbps", st["runtime"])
+            self.assertIn("phase_done", st["runtime"])
+            self.assertIn("phase_total", st["runtime"])
             self.assertIn("icloud", st["connections"])
             self.assertIn("fnos", st["connections"])
             self.assertIn("gphotos", st["connections"])
@@ -795,10 +798,14 @@ class V040BentoThumbsAndIndexSuite(unittest.TestCase):
 
             with urllib.request.urlopen(f"{base_http}/api/diagnostics", timeout=5) as resp:
                 diag = json.loads(resp.read().decode("utf-8"))
-            self.assertEqual(diag["version"], "0.4.0")
+            self.assertEqual(diag["version"], "0.4.1")
             self.assertEqual(diag["engine_backend"], "python")
             self.assertIn(diag["cpu_arch"]["fnos_platform"], ("x86", "arm", diag["cpu_arch"]["raw"].lower()))
             self.assertGreater(diag["memory"]["photobridge_rss_bytes"], 0)
+            self.assertEqual(
+                diag["memory"]["total_rss_mb"],
+                round(diag["memory"]["photobridge_rss_mb"] + diag["memory"]["icloudpd_rss_mb"], 2),
+            )
             self.assertTrue(diag["thumb_capabilities"]["icloud_cloudkit_thumb"])
             self.assertEqual(len(diag["backups"]), 1)
 
@@ -843,6 +850,130 @@ class V040BentoThumbsAndIndexSuite(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_v041_audit_regressions_heic_ffmpeg_guard_5200_backfill_and_live_dedup(self) -> None:
+        from unittest import mock
+        from photobridge.thumbs import ThumbService
+
+        # 1) Legacy pre-v0.4.1 unprefixed .jpg cache files are automatically purged on startup
+        cache_dir = self.var_dir / "thumb_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        legacy_file = cache_dir / "deadbeef1234567890abcdef_sm.jpg"
+        v2_file = cache_dir / "v2_deadbeef1234567890abcdef_sm.jpg"
+        legacy_file.write_bytes(b"\xff\xd8legacy\xff\xd9")
+        v2_file.write_bytes(b"\xff\xd8valid_v2\xff\xd9")
+
+        engine = SyncEngine(self.cfg_mgr, self.db, self.gp, self.ic)
+        tsvc = ThumbService(var_dir=self.var_dir, db=self.db, cloudkit=engine.cloudkit)
+        self.assertFalse(legacy_file.exists())
+        self.assertTrue(v2_file.exists())
+
+        # 2) Mock ffmpeg binary: MUST be invoked for .MOV video, MUST NEVER be invoked for .HEIC photo!
+        fake_ffmpeg = self.base / "fake_ffmpeg.sh"
+        ffmpeg_log = self.base / "ffmpeg_calls.log"
+        fake_ffmpeg.write_text(
+            "#!/bin/sh\n"
+            f"echo \"$*\" >> '{ffmpeg_log}'\n"
+            "for last; do true; done\n"
+            "printf '\\377\\330\\377\\340FAKE_FFMPEG_FRAME' > \"$last\"\n"
+            "dd if=/dev/zero bs=200 count=1 >> \"$last\" 2>/dev/null\n"
+            "printf '\\377\\331' >> \"$last\"\n",
+            encoding="utf-8",
+        )
+        fake_ffmpeg.chmod(0o755)
+
+        p_heic = self.fnos_dir / "GRID_IPHONE.HEIC"
+        p_heic.write_bytes(b"FAKE_GRID_HEIC_48MP_PAYLOAD")
+        p_live_jpg = self.fnos_dir / "FILM_LIVE.JPG"
+        p_live_mov = self.fnos_dir / "FILM_LIVE.MOV"
+        p_live_jpg.write_bytes(b"\xff\xd8\xff\xe0LIVE_STILL\xff\xd9")
+        p_live_mov.write_bytes(build_synthetic_live_mov(2.0))
+        p_standalone_mov = self.fnos_dir / "STANDALONE_30S.MOV"
+        p_standalone_mov.write_bytes(build_synthetic_live_mov(30.0))
+
+        self.cfg_mgr.save({"icloud_bidirectional": {"auto_upload_to_icloud": False}})
+        engine.run_sync_cycle("manual")
+
+        # 3) Recent Filmstrip must exclude live_video companion (.MOV) while keeping primary_photo + standalone video!
+        recent_names = [a["filename"] for a in self.db.get_dashboard_stats()["recent_assets"]]
+        self.assertIn("FILM_LIVE.JPG", recent_names)
+        self.assertIn("STANDALONE_30S.MOV", recent_names)
+        self.assertNotIn("FILM_LIVE.MOV", recent_names)
+
+        heic_row = self.db.get_asset_by_path(str(p_heic.resolve()))
+        mov_row = self.db.get_asset_by_path(str(p_standalone_mov.resolve()))
+        assert heic_row and mov_row
+
+        with mock.patch("photobridge.thumbs.detect_available_thumb_tools", return_value={"ffmpeg": str(fake_ffmpeg)}):
+            heic_thumb = tsvc.get_thumbnail(asset_id=int(heic_row["id"]), size="sm")
+            assert heic_thumb is not None
+            self.assertEqual(heic_thumb.tier, "tier4_placeholder")
+            self.assertFalse(ffmpeg_log.exists(), "ffmpeg must NEVER be called on .HEIC grid photos!")
+
+            mov_thumb = tsvc.get_thumbnail(asset_id=int(mov_row["id"]), size="sm")
+            assert mov_thumb is not None
+            self.assertEqual(mov_thumb.tier, "tier2_local_tool")
+            self.assertTrue(ffmpeg_log.is_file(), "ffmpeg SHOULD be called on standalone .MOV video!")
+
+        # 4) Cursor backfill across > 5,000 unlinked local iCloud assets (no 5,000-row ceiling)
+        now_iso = "2026-12-26T00:00:00+00:00"
+        with self.db.write_tx() as conn:
+            bulk_rows = [
+                (
+                    f"uuid-bulk-{i}",
+                    f"2026/12/BULK_{i}.HEIC",
+                    str(self.icloud_dir / f"BULK_{i}.HEIC"),
+                    str(self.icloud_dir),
+                    f"BULK_{i}.HEIC",
+                    f"bulk_{i}",
+                    ".heic",
+                    "image/heic",
+                    "photo",
+                    1024,
+                    1780000000000000000,
+                    f"sha-bulk-{i}",
+                    "icloud",
+                    now_iso,
+                    now_iso,
+                )
+                for i in range(5205)
+            ]
+            conn.executemany(
+                """
+                INSERT INTO media_assets (
+                    asset_uuid, rel_path, abs_path, root_dir, filename, stem_key, ext,
+                    mime_type, media_kind, file_size, mtime_ns, sha256, origin_source,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                bulk_rows,
+            )
+
+        self.db.upsert_icloud_asset_index_batch(
+            [
+                {
+                    "cpl_asset_id": "ASS-BULK-0",
+                    "cpl_master_id": "MAS-BULK-0",
+                    "filename": "BULK_0.HEIC",
+                    "filename_ascii_lower": "bulk_0.heic",
+                    "filename_unicode_lower": "bulk_0.heic",
+                },
+                {
+                    "cpl_asset_id": "ASS-BULK-5204",
+                    "cpl_master_id": "MAS-BULK-5204",
+                    "filename": "BULK_5204.HEIC",
+                    "filename_ascii_lower": "bulk_5204.heic",
+                    "filename_unicode_lower": "bulk_5204.heic",
+                },
+            ]
+        )
+        linked_cnt = self.db.backfill_unlinked_assets_from_icloud_index()
+        self.assertEqual(linked_cnt, 2)
+        r0 = self.db.get_asset_by_path(str(self.icloud_dir / "BULK_0.HEIC"))
+        r_last = self.db.get_asset_by_path(str(self.icloud_dir / "BULK_5204.HEIC"))
+        assert r0 and r_last
+        self.assertEqual(r0["icloud_master_id"], "MAS-BULK-0")
+        self.assertEqual(r_last["icloud_master_id"], "MAS-BULK-5204")
 
 
 if __name__ == "__main__":

@@ -1035,7 +1035,7 @@ class ICloudCloudKitClient:
                             {
                                 "fieldName": "direction",
                                 "comparator": "EQUALS",
-                                "fieldValue": {"type": "STRING", "value": "ASCENDING"},
+                                "fieldValue": {"type": "STRING", "value": "DESCENDING"},
                             },
                         ],
                     },
@@ -1806,8 +1806,12 @@ class ICloudCloudKitClient:
 
                 if new_in_page == 0:
                     break
+                # Bound master dict memory on 50k-100k+ photo libraries while preserving recent cross-page masters
+                if len(masters_by_name) > 400:
+                    keep_keys = list(masters_by_name.keys())[-150:]
+                    masters_by_name = {k: masters_by_name[k] for k in keep_keys}
                 offset += len(page_assets)
-                if offset >= 500000:
+                if offset >= MAX_INDEX_ASSETS:
                     break
 
         return total_indexed

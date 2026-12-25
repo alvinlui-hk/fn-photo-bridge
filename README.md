@@ -1,7 +1,7 @@
 # 相片三方同步中樞 · PhotoBridge for fnOS (`fn-photo-bridge`)
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-0.4.0-0071E3.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.4.1-0071E3.svg)](./CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/fnOS-%E2%89%A5%201.2.0%20(x86%20%2F%20ARM)-4F46E5.svg)](./fn-photo-bridge/manifest)
 
 > **飛牛相冊 (fnOS Photos) × Apple iCloud Photos × Google Photos** 原生雙向對帳與視覺化同步插件（免開 Mac・直連 CloudKit・多重防誤刪保護）。
@@ -66,7 +66,7 @@
 
 | 版本 | 狀態 | 核心里程碑 |
 |---|---|---|
-| **`v0.4.0`** | ✅ **已發佈** | 預設淺色 Bento 毛玻璃 UI、三方動態拓撲、四級縮圖快取服務、輕量 iCloud 資產索引表、實時資源診斷與升級自動備份 |
+| **`v0.4.1`** | ✅ **已發佈** | 預設淺色 Bento 毛玻璃 UI、三方動態拓撲（含實時速率）、四級縮圖快取服務（防分塊 HEIC 污染）、倒序優先輕量 iCloud 資產索引表、實時資源診斷與升級自動備份 |
 | **`v0.5.0`** | 🔜 下一版 | 待刪審批相片畫廊（多選批次操作欄）、右側滑出設定抽屜、飛牛統一網關 Unix Socket 整合、黑盒 HTTP API 契約測試凍結 |
 | **`v0.6.0`** | 📋 規劃中 | Rust 核心引擎 (`axum` + `rusqlite`) + `inotify` 安全聚合即時監聽 + Google Photos / 共享相簿 Rust 化（雙出 `x86` / `arm` 包，保留一鍵切換 Python 後備） |
 | **`v0.7.0`** | 📋 規劃中 | CloudKit 雙向引擎全 Rust 化，移除全部自研 Python 代碼 |

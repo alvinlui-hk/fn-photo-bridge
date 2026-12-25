@@ -5,6 +5,23 @@ This project adheres to [Semantic Versioning](https://semver.org/lang/zh-TW/).
 
 ---
 
+## [0.4.1] - 2026-12-26
+
+### Fixed & Improved
+- **禁止舊版 `ffmpeg` 處理分塊 (grid) `.HEIC` 相片並自動修復舊快取**：針對飛牛 `fnOS 1.2.x` (Debian 12) 預載 `ffmpeg 5.x` 解碼 iPhone 分塊 HEIC 只會抽出單一 `512×512` 區塊嘅問題，嚴格限制 `ffmpeg` 僅用於影片抽幀（`.mov` / `.mp4` 等），`vipsthumbnail` 補齊 `--rotate` 自動正向參數，並將縮圖快取升級為 `v2_` 前綴（啟動時自動清理舊無前綴快取）。
+- **iCloud 雲端資產索引改為「最新相片優先 (`DESCENDING`)」+ 全庫游標極速回填**：
+  - 首批 200 張最新相片落庫即觸發增量回填，首頁最新相片縮圖 2 秒內即可配對雲端 ID；
+  - 移除 `backfill_unlinked_assets_from_icloud_index` 原有 `LIMIT 5000` 上限，改為單一 SQLite 讀取連線 + `id` 游標分頁掃描全庫，並修復 `media_assets` 無新增更新時漏回填 `icloud_delete_queue` 嘅問題；
+  - 分頁索引期間自動限制 `masters_by_name` 記憶體字典大小，壓低數萬張大相庫索引期間之 Python RAM 峰值。
+- **首頁相片膠卷 Live Photo 去重 & 背景索引實時無縫刷新**：
+  - `recent_assets` 自動過濾 `live_role = 'live_video'` 伴隨短片，每組 Live Photo 合併顯示為單張 `LIVE` 卡片（獨立長影片照常顯示時長）；
+  - 背景索引進行期間每 3 秒實時更新診斷卡已索引張數，索引完成（及首批最新相片就緒）時自動刷新首頁膠卷並透過 `&ck=1` 即時將向量佔位卡升級為 Apple 官方 JPEG 真縮圖，無需手動按 F5。
+- **補齊 `/api/status` 實時傳輸速率與進度 & 診斷卡 RAM 精確對齊**：
+  - `runtime` 新增 `phase_done`、`phase_total`、`bytes_processed`、`rate_mbps` (`MB/s`) 與 `items_per_sec`，並顯示於三方動態拓撲管道膠囊；
+  - Linux 下優先讀取 `/proc/<pid>/smaps_rollup` 之 `Pss`（避免 PyInstaller 父子進程重複計算共用頁），並修正總記憶體 MB 顯示之 `0.01 MB` 四捨五入視覺誤差。
+
+---
+
 ## [0.4.0] - 2026-12-26
 
 ### Added

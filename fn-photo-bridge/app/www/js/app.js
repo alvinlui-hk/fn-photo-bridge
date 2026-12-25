@@ -38,6 +38,8 @@ let pollTimer = null;
 let activePickerTimer = null;
 let lastKnownSyncEpoch = null;
 let lastKnownPendingDel = null;
+let wasIndexingICloud = false;
+let earlyIndexFilmstripReloaded = false;
 const delBusy = new Set();
 
 function switchTab(tabName) {
@@ -89,6 +91,7 @@ async function refreshOverview(forceHydrate = false) {
 
     lastKnownSyncEpoch = rt.last_sync_epoch || null;
     lastKnownPendingDel = pendingDel;
+    wasIndexingICloud = Boolean(rt.is_indexing_icloud);
 
     renderRuntimeHeaderAndTopology(
       rt,
@@ -193,16 +196,29 @@ async function pollLightweightStatus() {
     const st = await api("api/status");
     const rt = st.runtime || {};
     const badges = st.badges || {};
+    const icConn = (st.connections || {}).icloud || {};
     renderRuntimeHeaderAndTopology(rt, st.connections || {}, badges);
 
-    const active = Boolean(rt.is_syncing) || (rt.active_flow && rt.active_flow !== "idle");
+    const isIndexing = Boolean(rt.is_indexing_icloud);
+    const active = Boolean(rt.is_syncing) || isIndexing || (rt.active_flow && rt.active_flow !== "idle");
     nextDelay = active ? FAST_POLL_MS : IDLE_POLL_MS;
 
-    // Trigger full overview reload ONLY when a sync run finishes or pending deletion count changes
+    // Trigger full overview reload when sync finishes, pending deletions change, or iCloud indexing completes/streams its first newest batch
     const epochChanged = rt.last_sync_epoch && rt.last_sync_epoch !== lastKnownSyncEpoch;
     const delChanged =
       lastKnownPendingDel !== null && Number(badges.pending_deletes || 0) !== lastKnownPendingDel;
-    if (epochChanged || delChanged) {
+    const indexingJustFinished = wasIndexingICloud && !isIndexing;
+    const firstNewestBatchReady =
+      isIndexing && !earlyIndexFilmstripReloaded && Number(icConn.indexed_count || 0) >= 200;
+    if (firstNewestBatchReady) {
+      earlyIndexFilmstripReloaded = true;
+    }
+    if (!isIndexing) {
+      earlyIndexFilmstripReloaded = false;
+    }
+    wasIndexingICloud = isIndexing;
+
+    if (epochChanged || delChanged || indexingJustFinished || firstNewestBatchReady) {
       await refreshOverview(false);
       await refreshDiagnostics();
     } else {
@@ -377,9 +393,10 @@ function renderDeleteQueueTable(delItems) {
 
   const lbSlides = delItems.map((d) => {
     const delId = Number(d.del_id);
+    const ckTag = d.cpl_master_id ? "&ck=1" : "";
     return {
-      smUrl: `api/media/thumb?del_id=${delId}&size=sm`,
-      lgUrl: `api/media/thumb?del_id=${delId}&size=lg`,
+      smUrl: `api/media/thumb?del_id=${delId}&size=sm${ckTag}`,
+      lgUrl: `api/media/thumb?del_id=${delId}&size=lg${ckTag}`,
       filename: d.filename,
       badgesHtml: d.companion_filename ? `<span class="badge info">LIVE</span>` : "",
       metaText: `待刪審批 #${delId} · ${fmtBytes(d.file_size)} · ${d.rel_path || ""}`,
@@ -389,6 +406,7 @@ function renderDeleteQueueTable(delItems) {
   tbody.innerHTML = delItems
     .map((d, idx) => {
       const delId = Number(d.del_id);
+      const ckTag = d.cpl_master_id ? "&ck=1" : "";
       const actionable = d.status === "pending_approval" || d.status === "failed";
       const isChecked = prevChecked.has(String(delId)) ? "checked" : "";
       const dis = delBusy.has(delId) ? "disabled" : "";
@@ -416,7 +434,7 @@ function renderDeleteQueueTable(delItems) {
 
       return `<tr>
         <td>${actionable ? `<input type="checkbox" class="del-row-chk" value="${delId}" ${isChecked} ${dis} />` : ""}</td>
-        <td><img class="del-mini-thumb" data-idx="${idx}" src="api/media/thumb?del_id=${delId}&size=sm" alt="${esc(d.filename)}" loading="lazy" /></td>
+        <td><img class="del-mini-thumb" data-idx="${idx}" src="api/media/thumb?del_id=${delId}&size=sm${ckTag}" alt="${esc(d.filename)}" loading="lazy" /></td>
         <td title="${esc(d.abs_path || "")}">
           <strong>${esc(d.filename)}</strong>
           <div class="muted" style="font-size:12px;">${esc(d.rel_path || "")}</div>
