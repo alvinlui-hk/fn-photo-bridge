@@ -1,0 +1,27 @@
+[
+  {
+    "stepTitle": "卸載選項",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "注意：卸載插件永遠唔會刪除你相冊資料夾入面嘅任何相片同影片原檔。"
+      },
+      {
+        "type": "radio",
+        "field": "wizard_purge_ledger",
+        "label": "同步對帳資料庫與已儲存 OAuth 憑證處理方式",
+        "initValue": "false",
+        "options": [
+          {
+            "label": "保留對帳記錄與設定（方便日後重裝升級）",
+            "value": "false"
+          },
+          {
+            "label": "徹底清除對帳資料庫與 OAuth 憑證",
+            "value": "true"
+          }
+        ]
+      }
+    ]
+  }
+]

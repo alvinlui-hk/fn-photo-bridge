@@ -1,0 +1,40 @@
+# Build outputs & third-party packaging binaries
+*.fpk
+tools/fnpack
+tools/fnpack-*
+
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Local runtime state, secrets, cookies & SQLite databases (NEVER commit!)
+_local_etc/
+_local_var/
+_local_tmp/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+settings.json
+icloud_cookies/
+*.session
+thumb_cache/
+pending_delete_trash/
+backups/
+
+# Future Rust engine build artifacts (v0.6.0+)
+target/
+
+# macOS & Editor metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.vscode/
+.idea/
+*.swp
+*~

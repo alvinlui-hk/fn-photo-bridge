@@ -1,0 +1,35 @@
+# fnOS Docker Compose 範本：用 icloudpd 直接由 iCloud 下載相片／影片到 NAS
+# 1) 先改 volumes 左邊兩個 host 路徑（用 fnOS 文件管理見到的實際路徑）
+# 2) 改 --username 下面個值做你嘅 Apple Account 電郵
+# 3) 在 fnOS 的 Docker → Compose 建立專案，貼上呢份內容並啟動
+# 4) 瀏覽器開 http://<NAS-IP>:18080 輸入 Apple 密碼及 2FA 驗證碼
+# 注意：Web UI 冇登入保護，只可留在屋企區網；唔好 port-forward 去互聯網。
+
+services:
+  icloudpd:
+    image: icloudpd/icloudpd:1.36.2
+    container_name: icloudpd
+    restart: unless-stopped
+    ports:
+      - "18080:8080"
+    volumes:
+      - /vol1/1000/Photos/iCloud:/data
+      - /vol1/1000/Docker/icloudpd:/config
+    environment:
+      TZ: Asia/Hong_Kong
+    command:
+      - icloudpd
+      - --directory
+      - /data
+      - --cookie-directory
+      - /config
+      - --username
+      - YOUR_APPLE_ID@example.com
+      - --watch-with-interval
+      - "3600"
+      - --password-provider
+      - webui
+      - --mfa-provider
+      - webui
+      # 有開「進階資料保護 ADP」就保留；冇開可以刪去
+      - --adp-web-access

@@ -1,0 +1,19 @@
+name: 💡 功能建議 (Feature Request)
+description: 提出新功能構想或使用體驗改進建議
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你遇到嘅使用場景或痛點 (Use Case / Problem)
+      placeholder: "例如：希望喺待刪清單可以按月份篩選..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望嘅功能效果 (Proposed Solution)
+    validations:
+      required: true

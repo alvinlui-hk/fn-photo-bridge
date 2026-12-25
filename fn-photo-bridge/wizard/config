@@ -1,0 +1,43 @@
+[
+  {
+    "stepTitle": "調整同步預設參數",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "進階設定（Google OAuth、Picker 揀相、多資料夾管理及 iCloud 認證）請直接打開桌面「相片三方同步中樞」Web 控制台操作。"
+      },
+      {
+        "type": "text",
+        "field": "wizard_sync_interval_min",
+        "label": "自動巡檢及同步間隔（分鐘）",
+        "initValue": "60",
+        "rules": [
+          {
+            "required": true,
+            "message": "請輸入同步間隔分鐘數"
+          },
+          {
+            "pattern": "^[1-9][0-9]{0,3}$",
+            "message": "請輸入 1 至 9999 嘅整數"
+          }
+        ]
+      },
+      {
+        "type": "select",
+        "field": "wizard_live_photo_policy",
+        "label": "Live Photo 上傳 Google Photos 策略",
+        "initValue": "photo_only",
+        "options": [
+          {
+            "label": "飛牛留齊 HEIC+MOV 原檔，Google Photos 只推靜態相片（防短片洗版）",
+            "value": "photo_only"
+          },
+          {
+            "label": "靜態相片與伴隨 MOV 短片全部推上 Google Photos",
+            "value": "both"
+          }
+        ]
+      }
+    ]
+  }
+]

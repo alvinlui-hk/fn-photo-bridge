@@ -1,0 +1,12 @@
+{
+  "data-share": {
+    "shares": [
+      {
+        "name": "fn-photo-bridge/icloud"
+      },
+      {
+        "name": "fn-photo-bridge/from-google"
+      }
+    ]
+  }
+}

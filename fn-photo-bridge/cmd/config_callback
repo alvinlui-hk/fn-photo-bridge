@@ -1,0 +1,30 @@
+#!/bin/bash
+set -u
+
+export PATH="/var/apps/python312/target/bin:${PATH}"
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+APP_DEST="${TRIM_APPDEST:-$(cd "${SCRIPT_DIR}/../app" && pwd)}"
+PKG_ETC="${TRIM_PKGETC:-${APP_DEST}/../_local_etc}"
+PKG_VAR="${TRIM_PKGVAR:-${APP_DEST}/../_local_var}"
+PKG_TMP="${TRIM_PKGTMP:-${APP_DEST}/../_local_tmp}"
+
+PY_BIN="/var/apps/python312/target/bin/python3"
+if [ ! -x "${PY_BIN}" ]; then
+    PY_BIN="$(command -v python3 || true)"
+fi
+
+if [ -n "${PY_BIN}" ] && [ -f "${APP_DEST}/server/main.py" ]; then
+    "${PY_BIN}" "${APP_DEST}/server/main.py" \
+        --apply-wizard-env \
+        --etc "${PKG_ETC}" \
+        --var "${PKG_VAR}" \
+        --tmp "${PKG_TMP}" \
+        --www "${APP_DEST}/www" || exit 1
+fi
+
+if "${SCRIPT_DIR}/main" status >/dev/null 2>&1; then
+    "${SCRIPT_DIR}/main" restart || exit 1
+fi
+
+exit 0

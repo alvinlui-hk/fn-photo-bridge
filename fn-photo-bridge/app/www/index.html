@@ -1,0 +1,797 @@
+<!doctype html>
+<html lang="zh-HK" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>相片三方同步中樞 · PhotoBridge for fnOS</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- Admin PIN Modal -->
+  <div id="pin-banner" class="pin-modal hidden" role="dialog" aria-modal="true">
+    <div class="pin-card">
+      <div class="pin-icon">🔒</div>
+      <h3>管理員驗證</h3>
+      <p>此控制台已啟用管理員 PIN 碼保護，請輸入 PIN 解鎖以瀏覽相片縮圖與設定：</p>
+      <div class="row">
+        <input type="password" id="pin-input" placeholder="輸入管理員 PIN" autocomplete="current-password" />
+        <button type="button" id="btn-pin-submit" class="btn primary">解鎖</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- High-Resolution Photo Lightbox Modal -->
+  <div id="lightbox-modal" class="lightbox-modal hidden" role="dialog" aria-modal="true">
+    <div id="lightbox-backdrop" class="lightbox-backdrop"></div>
+    <div class="lightbox-content">
+      <button type="button" id="btn-lb-close" class="lb-close" aria-label="關閉預覽">✕</button>
+      <button type="button" id="btn-lb-prev" class="lb-nav lb-prev" aria-label="上一張">‹</button>
+      <button type="button" id="btn-lb-next" class="lb-nav lb-next" aria-label="下一張">›</button>
+      <div class="lb-stage">
+        <img id="lb-image" src="" alt="相片預覽" />
+      </div>
+      <div class="lb-caption">
+        <div class="lb-title-row">
+          <strong id="lb-filename"></strong>
+          <div id="lb-badges" class="lb-badges"></div>
+        </div>
+        <div id="lb-meta" class="lb-meta"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Stacked Top-Right Toast Container -->
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <div class="app-shell">
+    <!-- Left Glassmorphism Sidebar (collapses to bottom floating dock on <= 920px) -->
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="5"></rect>
+            <circle cx="8.5" cy="8.5" r="1.6"></circle>
+            <path d="M21 15l-5-5L5 21"></path>
+          </svg>
+        </div>
+        <div class="brand-copy">
+          <div class="brand-title-row">
+            <span class="brand-name">相片同步中樞</span>
+            <span id="app-version" class="ver-pill">v0.4.0</span>
+          </div>
+          <span class="brand-sub">fnOS × iCloud × Google</span>
+        </div>
+      </div>
+
+      <nav class="nav-list" aria-label="主導航">
+        <button type="button" class="tab nav-item active" data-tab="dashboard">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="7.5" height="9" rx="2"></rect>
+            <rect x="13.5" y="3" width="7.5" height="5.5" rx="2"></rect>
+            <rect x="13.5" y="11.5" width="7.5" height="9.5" rx="2"></rect>
+            <rect x="3" y="15" width="7.5" height="6" rx="2"></rect>
+          </svg>
+          <span class="nav-label">總覽與動態</span>
+        </button>
+
+        <button type="button" class="tab nav-item" data-tab="phase2">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M17 2.1l4 4-4 4"></path>
+            <path d="M3 12.2v-2a4 4 0 0 1 4-4h14"></path>
+            <path d="M7 21.9l-4-4 4-4"></path>
+            <path d="M21 11.8v2a4 4 0 0 1-4 4H3"></path>
+          </svg>
+          <span class="nav-label">待刪與雙向佇列</span>
+          <span id="tab-del-badge" class="tab-count hidden">0</span>
+        </button>
+
+        <button type="button" class="tab nav-item" data-tab="folders">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"></path>
+          </svg>
+          <span class="nav-label">iCloud 與資料夾</span>
+        </button>
+
+        <button type="button" class="tab nav-item" data-tab="google">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9"></circle>
+            <path d="M12 3a4.5 4.5 0 0 1 0 9 4.5 4.5 0 0 1 0 9"></path>
+            <path d="M3 12a4.5 4.5 0 0 1 9 0 4.5 4.5 0 0 1 9 0"></path>
+          </svg>
+          <span class="nav-label">Google Photos</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="health-mini">
+          <span id="sidebar-dot" class="pulse-dot ok"></span>
+          <span id="sidebar-health-text" class="health-text">系統連線就緒</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <header class="topbar">
+        <div class="topbar-title">
+          <h1 id="page-heading">總覽與三方動態</h1>
+          <p id="page-subheading" class="subtitle">飛牛相冊 × iCloud Photos × Google Photos 視覺化增量對帳中樞</p>
+        </div>
+        <div class="top-actions">
+          <div id="runtime-badge" class="status-pill idle">
+            <span class="status-dot"></span>
+            <span id="runtime-badge-text">待機中</span>
+          </div>
+          <button type="button" id="btn-theme-toggle" class="btn icon-btn" title="切換淺色／深色外觀" aria-label="切換淺色或深色主題">
+            <span id="theme-icon">☀️</span>
+          </button>
+          <button type="button" id="btn-sync-now" class="btn primary sync-cta">
+            <span id="sync-btn-spinner" class="btn-ring hidden" aria-hidden="true"></span>
+            <span id="sync-btn-label">立即掃描並同步</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="container">
+        <!-- ==========================================================
+             TAB 1: VISUAL BENTO DASHBOARD (v0.4.0 Redesign)
+             ========================================================== -->
+        <section id="tab-dashboard" class="tab-panel active">
+          <div id="dash-del-banner" class="alert-banner hidden">
+            <div class="alert-banner-copy">
+              <span class="alert-icon">🔔</span>
+              <div id="dash-del-banner-text"></div>
+            </div>
+            <button type="button" id="btn-jump-del-tab" class="btn primary small">前往待刪審批清單</button>
+          </div>
+
+          <!-- 1. Tri-Cloud Live Flow Topology Hero Card -->
+          <div class="bento-card topology-card">
+            <div class="card-header compact">
+              <div>
+                <h2>三方雲端實時同步拓撲</h2>
+                <span id="topo-stage-subtitle" class="muted small-text">雙向防迴圈對帳引擎運作正常</span>
+              </div>
+              <span id="topo-flow-pill" class="flow-stage-pill idle">待機巡檢中</span>
+            </div>
+
+            <div class="topology-grid">
+              <!-- Node 1: iCloud Photos -->
+              <div id="node-icloud" class="cloud-node icloud-node">
+                <div class="node-head">
+                  <div class="node-icon icloud-bg">
+                    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"></path>
+                    </svg>
+                  </div>
+                  <span id="topo-ic-pill" class="badge">檢查中</span>
+                </div>
+                <div class="node-title">iCloud Photos</div>
+                <div id="topo-ic-metric" class="node-metric num">0 張雲端索引</div>
+                <div id="topo-ic-sub" class="node-sub">共用 2FA Session 雙向直連</div>
+              </div>
+
+              <!-- Pipeline A: iCloud <-> fnOS -->
+              <div id="pipe-ic-fnos" class="flow-pipe" data-dir="idle">
+                <div id="pipe-ic-label" class="pipe-pill">雙向就緒</div>
+                <svg class="pipe-svg" viewBox="0 0 160 36" preserveAspectRatio="none" aria-hidden="true">
+                  <line x1="8" y1="18" x2="152" y2="18" class="pipe-track" />
+                  <line x1="8" y1="18" x2="152" y2="18" class="pipe-stream" />
+                  <circle cx="8" cy="18" r="3.5" class="pipe-endpoint icloud-ep" />
+                  <circle cx="152" cy="18" r="3.5" class="pipe-endpoint fnos-ep" />
+                </svg>
+                <div id="pipe-ic-caption" class="pipe-caption">原檔拉取 ⇄ 直推／軟刪</div>
+              </div>
+
+              <!-- Node 2: fnOS NAS Core -->
+              <div id="node-fnos" class="cloud-node fnos-node">
+                <div class="node-head">
+                  <div class="node-icon fnos-bg">
+                    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <rect x="2" y="3" width="20" height="8" rx="2.5"></rect>
+                      <rect x="2" y="13" width="20" height="8" rx="2.5"></rect>
+                      <circle cx="6" cy="7" r="1"></circle>
+                      <circle cx="6" cy="17" r="1"></circle>
+                    </svg>
+                  </div>
+                  <span class="badge info">核心帳本</span>
+                </div>
+                <div class="node-title">飛牛相冊 NAS</div>
+                <div class="node-metric"><span id="kpi-total-assets" class="num">0</span> <span class="unit">檔</span></div>
+                <div id="kpi-total-bytes" class="node-sub num">共 0 MB 原檔在庫</div>
+              </div>
+
+              <!-- Pipeline B: fnOS <-> Google Photos -->
+              <div id="pipe-fnos-gp" class="flow-pipe" data-dir="idle">
+                <div id="pipe-gp-label" class="pipe-pill">備份待命</div>
+                <svg class="pipe-svg" viewBox="0 0 160 36" preserveAspectRatio="none" aria-hidden="true">
+                  <line x1="8" y1="18" x2="152" y2="18" class="pipe-track" />
+                  <line x1="8" y1="18" x2="152" y2="18" class="pipe-stream" />
+                  <circle cx="8" cy="18" r="3.5" class="pipe-endpoint fnos-ep" />
+                  <circle cx="152" cy="18" r="3.5" class="pipe-endpoint gp-ep" />
+                </svg>
+                <div id="pipe-gp-caption" class="pipe-caption">自動備份 ⇄ Picker 匯入</div>
+              </div>
+
+              <!-- Node 3: Google Photos -->
+              <div id="node-gphotos" class="cloud-node gphotos-node">
+                <div class="node-head">
+                  <div class="node-icon gp-bg">
+                    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <circle cx="12" cy="12" r="9"></circle>
+                      <path d="M12 3a4.5 4.5 0 0 1 0 9 4.5 4.5 0 0 1 0 9"></path>
+                      <path d="M3 12a4.5 4.5 0 0 1 9 0 4.5 4.5 0 0 1 9 0"></path>
+                    </svg>
+                  </div>
+                  <span id="topo-gp-pill" class="badge">未連結</span>
+                </div>
+                <div class="node-title">Google Photos</div>
+                <div class="node-metric"><span id="kpi-gp-uploaded" class="num">0</span> <span class="unit">檔</span></div>
+                <div id="kpi-gp-pending" class="node-sub num">待上傳 0 · 失敗 0</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 2. Three Bento SVG Donut Stat Cards -->
+          <div class="bento-stats-grid">
+            <!-- Ring 1: Google Photos Coverage -->
+            <div class="bento-card ring-card">
+              <div class="ring-visual">
+                <svg class="donut-svg" viewBox="0 0 44 44">
+                  <circle class="donut-track" cx="22" cy="22" r="17.5"></circle>
+                  <circle id="ring-gp-bar" class="donut-bar gp-stroke" cx="22" cy="22" r="17.5" stroke-dasharray="0 110"></circle>
+                </svg>
+                <div id="ring-gp-pct" class="ring-center num">0%</div>
+              </div>
+              <div class="ring-info">
+                <div class="kpi-label">Google Photos 雲端備份率</div>
+                <div id="ring-gp-headline" class="ring-headline num">0 / 0 檔已完成</div>
+                <div id="ring-gp-detail" class="kpi-sub">自動過濾短片免洗版</div>
+              </div>
+            </div>
+
+            <!-- Ring 2: Live Photo Pairing -->
+            <div class="bento-card ring-card">
+              <div class="ring-visual">
+                <svg class="donut-svg" viewBox="0 0 44 44">
+                  <circle class="donut-track" cx="22" cy="22" r="17.5"></circle>
+                  <circle id="ring-live-bar" class="donut-bar ic-stroke" cx="22" cy="22" r="17.5" stroke-dasharray="0 110"></circle>
+                </svg>
+                <div id="ring-live-pct" class="ring-center num">LIVE</div>
+              </div>
+              <div class="ring-info">
+                <div class="kpi-label">Live Photo 配對識別</div>
+                <div id="kpi-live-pairs" class="ring-headline num">0 對</div>
+                <div id="kpi-skipped-mov" class="kpi-sub num">已過濾 0 段短片免洗版 Google</div>
+              </div>
+            </div>
+
+            <!-- Ring 3: iCloud Bidirectional Health -->
+            <div class="bento-card ring-card">
+              <div class="ring-visual">
+                <svg class="donut-svg" viewBox="0 0 44 44">
+                  <circle class="donut-track" cx="22" cy="22" r="17.5"></circle>
+                  <circle id="ring-ic-bar" class="donut-bar fnos-stroke" cx="22" cy="22" r="17.5" stroke-dasharray="110 110"></circle>
+                </svg>
+                <div id="ring-ic-pct" class="ring-center num">100%</div>
+              </div>
+              <div class="ring-info">
+                <div class="kpi-label">iCloud 雙向回推 &amp; 待刪審批</div>
+                <div id="kpi-ic-pending" class="ring-headline num">0 項</div>
+                <div id="kpi-ic-origin" class="kpi-sub num">純飛牛直連 CloudKit 自動同步中</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3. Recent Media Thumbnail Filmstrip / Visual Grid -->
+          <div class="bento-card">
+            <div class="card-header">
+              <div>
+                <h2>最新入庫相片／影片膠卷</h2>
+                <span class="muted small-text">最近變動或新增嘅 30 項媒體（點擊縮圖可放大預覽，支援 HEIC / MOV 雲端微縮圖）</span>
+              </div>
+              <span id="filmstrip-count-pill" class="badge">0 項</span>
+            </div>
+            <div id="recent-filmstrip" class="filmstrip-grid">
+              <div class="empty-state">尚未掃描到相片或影片，撳右上角「立即掃描並同步」開始建立相庫。</div>
+            </div>
+          </div>
+
+          <!-- 4. Two-Column Bottom Row: Recent Sync Runs + System Resource & Diagnostics Baseline -->
+          <div class="dash-bottom-grid">
+            <div class="bento-card">
+              <div class="card-header">
+                <h2>最近同步任務記錄</h2>
+                <button type="button" id="btn-retry-failed" class="btn ghost small">重試失敗 Google 上傳</button>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th>觸發</th>
+                      <th>狀態</th>
+                      <th>結果摘要</th>
+                      <th>完成時間</th>
+                    </tr>
+                  </thead>
+                  <tbody id="runs-tbody">
+                    <tr><td colspan="5" class="muted">尚無同步記錄</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="bento-card diag-card">
+              <div class="card-header">
+                <div>
+                  <h2>系統資源與架構診斷</h2>
+                  <span class="muted small-text">實測記憶體與硬體基準（Rust 轉型對照）</span>
+                </div>
+                <button type="button" id="btn-refresh-diag" class="btn ghost small">重新整理</button>
+              </div>
+
+              <div class="diag-metrics">
+                <div class="diag-metric-box">
+                  <span class="diag-label">PhotoBridge 主進程 RAM</span>
+                  <strong id="diag-pb-ram" class="diag-val num">— MB</strong>
+                  <span id="diag-engine-tag" class="diag-sub">Python 引擎</span>
+                </div>
+                <div class="diag-metric-box">
+                  <span class="diag-label">託管 icloudpd RAM</span>
+                  <strong id="diag-ic-ram" class="diag-val num">— MB</strong>
+                  <span id="diag-total-ram" class="diag-sub num">合共 — MB</span>
+                </div>
+              </div>
+
+              <div class="diag-kv-list">
+                <div class="diag-kv">
+                  <span>CPU 硬體架構</span>
+                  <strong id="diag-arch" class="num">偵測中...</strong>
+                </div>
+                <div class="diag-kv">
+                  <span>系統／Python 環境</span>
+                  <strong id="diag-os">—</strong>
+                </div>
+                <div class="diag-kv">
+                  <span>可用縮圖引擎</span>
+                  <strong id="diag-thumb-tools">iCloud 雲端 + EXIF</strong>
+                </div>
+                <div class="diag-kv">
+                  <span>本地縮圖快取佔用</span>
+                  <strong id="diag-thumb-cache" class="num">0 MB / 500 MB</strong>
+                </div>
+                <div class="diag-kv">
+                  <span>iCloud 雲端資產索引</span>
+                  <strong id="diag-ic-index" class="num">0 張</strong>
+                </div>
+                <div class="diag-kv">
+                  <span>自動升級備份快照</span>
+                  <strong id="diag-backups" class="num">0 份</strong>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==========================================================
+             TAB 2 (data-tab="phase2"): ICLOUD BIDIRECTIONAL & DELETIONS
+             ========================================================== -->
+        <section id="tab-phase2" class="tab-panel">
+          <div class="bento-card">
+            <div class="card-header">
+              <h2>1. 飛牛 ⇄ iCloud 雙向同步策略設定（免開 Mac・純飛牛 24/7 直連）</h2>
+              <span id="ck-ready-pill" class="badge warn">檢查 iCloud Session 中...</span>
+            </div>
+            <p class="hint">
+              自動共用「iCloud 與資料夾」分頁已登入嘅 2FA Cookie（無需輸入第二次驗證碼）。每次排程會<strong>先處理飛牛本地新增／修改上傳與待刪保護，然後先拉取 iCloud 新相</strong>，徹底杜絕「刪完又被拉返落嚟」迴圈。
+            </p>
+
+            <div class="switch-list">
+              <label class="switch-item" for="bidir-auto-upload">
+                <input type="checkbox" id="bidir-auto-upload" class="ios-switch" checked />
+                <span class="switch-copy">
+                  <strong>自動上傳飛牛新相 &amp; Google Picker 匯入相片至 iCloud Photos</strong>
+                  <small>飛牛放入新相／影片即自動直推上 iCloud</small>
+                </span>
+              </label>
+
+              <label class="switch-item" for="bidir-mod-coexist">
+                <input type="checkbox" id="bidir-mod-coexist" class="ios-switch" checked />
+                <span class="switch-copy">
+                  <strong>飛牛改相後「新舊並存」同步上 iCloud</strong>
+                  <small>喺飛牛旋轉／修圖覆蓋原檔後，自動上傳修改版上 iCloud，同時保留雲端舊原圖唔覆蓋</small>
+                </span>
+              </label>
+            </div>
+
+            <div class="grid-2" style="margin-top:16px;">
+              <div class="form-group">
+                <label for="bidir-delete-mode">飛牛相冊刪相回推策略</label>
+                <select id="bidir-delete-mode">
+                  <option value="semi_auto">半自動審批（最穩陣・推薦）：飛牛刪相先入下方待審批清單，確認後移入 iCloud「最近刪除」保留 30 日</option>
+                  <option value="disabled">關閉刪除回推：飛牛刪相唔影響 iCloud</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label for="bidir-cb-limit">防誤刪熔斷上限（單次最多同時消失幾多張相）</label>
+                <input type="number" id="bidir-cb-limit" min="1" max="500" value="15" />
+                <span class="field-note">若硬碟未掛載或單次超過此數量同時消失，系統會自動鎖死唔排入待刪並發出警告。</span>
+              </div>
+            </div>
+
+            <div class="btn-row">
+              <button type="button" id="btn-save-bidir" class="btn primary">儲存雙向同步設定</button>
+              <button type="button" id="btn-ic-push-now" class="btn">立即執行 iCloud 上傳佇列</button>
+              <button type="button" id="btn-ic-retry-push" class="btn ghost small">重試失敗 iCloud 上傳項目</button>
+            </div>
+          </div>
+
+          <div class="bento-card">
+            <div class="card-header">
+              <h2>2. 待同步刪除審批清單（確認後移入 iCloud「最近刪除」保留 30 日）</h2>
+              <div class="btn-row">
+                <button type="button" id="btn-del-approve-selected" class="btn danger small">確認移入 iCloud 最近刪除（所選）</button>
+                <button type="button" id="btn-del-approve-all" class="btn primary small">一鍵確認全部待審批</button>
+                <button type="button" id="btn-refresh-queue" class="btn ghost small">重新整理</button>
+              </div>
+            </div>
+            <p class="hint">
+              當你喺飛牛相冊勾選「同時刪除源文件」刪相後，按「立即掃描並同步」就會出現喺下面（點擊縮圖可放大核對真身；等待審批期間自動攔截 <code>icloudpd</code> 重複拉取）。萬一刪錯，撳<strong>「誤刪救回」</strong>即可一鍵還原原檔落飛牛！
+            </p>
+
+            <div id="cb-alert-box" class="alert-banner danger-banner hidden">
+              <div id="cb-alert-text"></div>
+              <button type="button" id="btn-cb-override" class="btn danger small">確認係本人刪相・載入待審批清單</button>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th style="width:36px;"><input type="checkbox" id="del-select-all" /></th>
+                    <th style="width:68px;">預覽</th>
+                    <th>已從飛牛刪除嘅檔案</th>
+                    <th>大小</th>
+                    <th>偵測時間</th>
+                    <th>狀態</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="del-queue-tbody">
+                  <tr><td colspan="7" class="muted">目前冇待審批刪除嘅 iCloud 相片</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="bento-card">
+            <div class="card-header">
+              <h2>3. 飛牛 ➔ iCloud 自動上傳 &amp; 修改並存佇列明細（最近 60 項）</h2>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>佇列 ID</th>
+                    <th>類型</th>
+                    <th>主檔案</th>
+                    <th>伴隨 Live 短片</th>
+                    <th>來源</th>
+                    <th>狀態</th>
+                    <th>建立時間</th>
+                  </tr>
+                </thead>
+                <tbody id="queue-tbody">
+                  <tr><td colspan="7" class="muted">目前佇列為空</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="bento-card">
+            <details class="api-spec">
+              <summary class="details-summary">進階選用：外部 Mac Swift PhotoKit / iOS 補推 Agent REST 接口設定</summary>
+              <div style="margin-top:16px;">
+                <div class="grid-2">
+                  <label class="switch-item" for="p2-agent-enabled">
+                    <input type="checkbox" id="p2-agent-enabled" class="ios-switch" />
+                    <span class="switch-copy">
+                      <strong>開放外部 Agent REST 接口</strong>
+                      <small>啟用 <code>/api/v1/agent/icloud/*</code> 供外部工具拉取佇列</small>
+                    </span>
+                  </label>
+                  <div class="form-group">
+                    <label for="p2-agent-token">Bearer Agent Token</label>
+                    <div class="row">
+                      <input type="text" id="p2-agent-token" readonly />
+                      <button type="button" id="btn-rotate-token" class="btn small">重新產生</button>
+                      <button type="button" id="btn-save-p2" class="btn primary small">儲存開關</button>
+                    </div>
+                  </div>
+                </div>
+                <pre id="p2-curl-example" class="log-box"></pre>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <!-- ==========================================================
+             TAB 3 (data-tab="folders"): FOLDERS & ICLOUD PULL
+             ========================================================== -->
+        <section id="tab-folders" class="tab-panel">
+          <div class="bento-card">
+            <div class="card-header">
+              <h2>飛牛目錄授權與同步策略</h2>
+            </div>
+            <div class="discovered-box">
+              <strong>飛牛系統已授權／共享路徑（點擊可快速填入）：</strong>
+              <div id="fnos-path-chips" class="chips"></div>
+              <p class="hint small-text">提示：如需讀寫你現有嘅飛牛相冊目錄（例如 <code>/vol1/1000/Photos</code>），請先去飛牛桌面「應用中心 → 相片三方同步中樞 → 設置 → 授權目錄」勾選該資料夾。</p>
+            </div>
+
+            <div class="grid-2">
+              <div class="form-group">
+                <label for="cfg-icloud-dir">iCloud 相片下載／監聽目錄 (<code>icloud_watch_dir</code>)</label>
+                <input type="text" id="cfg-icloud-dir" placeholder="/vol1/1000/Photos/iCloud" />
+                <span class="field-note">此目錄內嘅相會標記為「源自 iCloud」：自動備份上 Google Photos，但絕唔會重複排入補推回 iCloud 佇列。</span>
+              </div>
+              <div class="form-group">
+                <label for="cfg-gphotos-dir">Google Picker 揀相匯入目錄 (<code>google_import_dir</code>)</label>
+                <input type="text" id="cfg-gphotos-dir" placeholder="/vol1/1000/Photos/FromGoogle" />
+                <span class="field-note">由 Google Picker 手揀拉回嘅原檔會按 <code>YYYY/MM</code> 存入此處，並自動排入待補推 iCloud 佇列。</span>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label for="cfg-fnos-dirs">其他飛牛相冊本地目錄（每行一個絕對路徑）</label>
+              <textarea id="cfg-fnos-dirs" rows="3" placeholder="/vol1/1000/Photos/Camera&#10;/vol1/1000/Photos/Family"></textarea>
+              <span class="field-note">放入呢度嘅相片（例如相機 SD 卡抄入飛牛）會自動推上 Google Photos，同時排入待補推 iCloud 佇列。</span>
+            </div>
+
+            <div class="grid-3">
+              <div class="form-group">
+                <label for="cfg-live-policy">Live Photo 上傳 Google Photos 策略</label>
+                <select id="cfg-live-policy">
+                  <option value="photo_only">飛牛留齊 HEIC+MOV 原檔，上 Google 只推靜態相片 (推薦)</option>
+                  <option value="both">靜態相片＋伴隨 MOV 短片全部推上 Google Photos</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label for="cfg-interval">背景自動巡檢間隔（分鐘）</label>
+                <input type="number" id="cfg-interval" min="1" max="9999" value="60" />
+              </div>
+              <div class="form-group">
+                <label for="cfg-admin-pin">控制台管理員 PIN（選填，留空不變）</label>
+                <input type="password" id="cfg-admin-pin" placeholder="設定局域網訪問保護 PIN" />
+              </div>
+            </div>
+
+            <div class="switch-list" style="margin-bottom:16px;">
+              <label class="switch-item" for="cfg-auto-sync">
+                <input type="checkbox" id="cfg-auto-sync" class="ios-switch" checked />
+                <span class="switch-copy">
+                  <strong>啟用飛牛背景定時自動巡檢與同步</strong>
+                  <small>按上方設定嘅分鐘間隔自動執行雙向對帳</small>
+                </span>
+              </label>
+            </div>
+
+            <div class="btn-row">
+              <button type="button" id="btn-save-folders" class="btn primary">儲存目錄與同步設定</button>
+            </div>
+          </div>
+
+          <div class="bento-card">
+            <div class="card-header">
+              <h2>iCloud Photos 自動拉取模式</h2>
+              <span id="ic-daemon-pill" class="badge">外部目錄模式</span>
+            </div>
+            <div class="form-group">
+              <label for="cfg-icloud-mode">選擇運作模式</label>
+              <select id="cfg-icloud-mode">
+                <option value="external_folder">外部 icloudpd 目錄協同模式（配合你現有嘅 Docker 版 icloudpd，最穩定）</option>
+                <option value="managed_cli">由本插件內置 Python 虛擬環境直接託管執行 icloudpd</option>
+              </select>
+            </div>
+
+            <div id="managed-icloud-panel" class="managed-panel hidden">
+              <div class="grid-3">
+                <div class="form-group">
+                  <label for="ic-apple-id">Apple ID 電郵</label>
+                  <input type="email" id="ic-apple-id" placeholder="your_apple_id@icloud.com" />
+                </div>
+                <div class="form-group">
+                  <label for="ic-recent-limit">下載數量限制（<code>0</code> = 自動下載全部相片）</label>
+                  <input type="number" id="ic-recent-limit" min="0" value="0" />
+                </div>
+                <div class="form-group">
+                  <label for="ic-pypi-mirror">PyPI 安裝鏡像源</label>
+                  <input type="text" id="ic-pypi-mirror" value="https://pypi.org/simple" />
+                </div>
+              </div>
+
+              <div class="switch-list" style="margin-bottom:16px;">
+                <label class="switch-item" for="ic-download-adjusted">
+                  <input type="checkbox" id="ic-download-adjusted" class="ios-switch" />
+                  <span class="switch-copy">
+                    <strong>開啟 <code>original + adjusted</code> 雙版本模式</strong>
+                    <small>同時下載未執原檔＋喺 iPhone 裁切／調色／人像景深後嘅成品相</small>
+                  </span>
+                </label>
+
+                <label class="switch-item" for="ic-sync-shared-lib">
+                  <input type="checkbox" id="ic-sync-shared-lib" class="ios-switch" />
+                  <span class="switch-copy">
+                    <strong>同時下載 iOS 16+「iCloud 共享圖庫」 <span id="ic-shared-libs-hint" class="badge"></span></strong>
+                    <small>與家人共用嘅 100% 原檔圖庫，存入 <code>SharedLibrary</code> 資料夾</small>
+                  </span>
+                </label>
+
+                <label class="switch-item" for="ic-sync-albums">
+                  <input type="checkbox" id="ic-sync-albums" class="ios-switch" />
+                  <span class="switch-copy">
+                    <strong>自動按「個人 Album」建立分類資料夾</strong>
+                    <small>CloudKit 直連極速分類入 <code>Albums/相簿名</code>，Linux 硬連結零額外空間佔用</small>
+                  </span>
+                </label>
+
+                <label class="switch-item" for="ic-include-hidden">
+                  <input type="checkbox" id="ic-include-hidden" class="ios-switch" />
+                  <span class="switch-copy">
+                    <strong>連同 iPhone「已隱藏 (Hidden)」相簿一齊下載</strong>
+                    <small>預設關閉，啟用後存入 <code>Hidden</code> 子目錄</small>
+                  </span>
+                </label>
+
+                <label class="switch-item" for="ic-adp">
+                  <input type="checkbox" id="ic-adp" class="ios-switch" />
+                  <span class="switch-copy">
+                    <strong>帳號已特登開啟端對端「進階資料保護 (ADP)」(<code>--adp-web-access</code>)</strong>
+                    <small>一般用戶請勿開啟，否則會卡住 waiting 120s！</small>
+                  </span>
+                </label>
+              </div>
+
+              <div class="btn-row">
+                <button type="button" id="btn-save-ic-cfg" class="btn">儲存 iCloud 參數</button>
+                <button type="button" id="btn-install-icloudpd" class="btn">一鍵安裝／更新內置 icloudpd</button>
+                <button type="button" id="btn-start-ic-daemon" class="btn primary">啟動託管 icloudpd</button>
+                <button type="button" id="btn-stop-ic-daemon" class="btn danger ghost">停止進程</button>
+                <a id="link-ic-webui" href="icloud-webui/" target="_blank" rel="noopener" class="btn ghost">打開 iCloud 密碼／2FA 登入頁</a>
+                <button type="button" id="btn-discover-libs" class="btn ghost small">偵測 iOS 16+ 共享圖庫</button>
+                <button type="button" id="btn-sync-albums-now" class="btn ghost small">立即同步個人 Album 分類</button>
+              </div>
+
+              <div id="ic-live-auth-card" class="picker-status hidden" style="margin-top:14px;">
+                <div id="ic-live-state-text" style="font-weight:600;margin-bottom:8px;"></div>
+                <div id="ic-auth-pwd-row" class="row hidden">
+                  <input type="password" id="ic-pwd-input" placeholder="直接喺呢度輸入 Apple ID 密碼..." />
+                  <button type="button" id="btn-ic-submit-pwd" class="btn primary">提交 Apple ID 密碼</button>
+                </div>
+                <div id="ic-auth-mfa-row" class="row hidden">
+                  <input type="text" id="ic-mfa-input" maxlength="8" inputmode="numeric" placeholder="輸入 iPhone 彈出嘅 6 位數驗證碼..." />
+                  <button type="button" id="btn-ic-submit-mfa" class="btn primary">提交 2FA 驗證碼</button>
+                </div>
+                <div id="ic-auth-running-row" class="row hidden" style="margin-top:6px;">
+                  <button type="button" id="btn-ic-resume-now" class="btn small">跳過等待・立即檢查 iCloud 新相</button>
+                </div>
+              </div>
+
+              <pre id="ic-log-box" class="log-box">尚無託管進程日誌</pre>
+            </div>
+          </div>
+
+          <div class="bento-card">
+            <div class="card-header">
+              <h2>傳統「共享相簿 (Shared Albums)」全自動追蹤下載（免密碼・免每兩個月入 2FA）</h2>
+            </div>
+            <p class="hint">
+              針對可以俾 Like／留言嗰種傳統 iCloud 共享相簿：喺 iPhone 入去該共享相簿 ➔ 撳右上角人仔 ➔ 開啟 <strong>「公開網站 (Public Website)」</strong>，將攞到嘅 <code>https://www.icloud.com/sharedalbum/#...</code> 連結貼落下面，飛牛就會每小時自動追新相落 <code>SharedAlbums/相簿名</code> 資料夾！
+            </p>
+            <div class="grid-2">
+              <div class="form-group">
+                <label for="sa-url-input">共享相簿「公開網站」連結（或 <code>#</code> 後面嘅 Token）</label>
+                <input type="text" id="sa-url-input" placeholder="https://www.icloud.com/sharedalbum/#B0z5qXGF1..." />
+              </div>
+              <div class="form-group">
+                <label for="sa-label-input">自訂資料夾名稱（選填，留空會自動用返共享相簿原名）</label>
+                <div class="row">
+                  <input type="text" id="sa-label-input" placeholder="例如：屋企人共享相簿" />
+                  <button type="button" id="btn-sa-add" class="btn primary">新增並立即拉相</button>
+                  <button type="button" id="btn-sa-sync-all" class="btn">全部重新檢查</button>
+                </div>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>共享相簿名稱</th>
+                    <th>Token</th>
+                    <th>已下載檔案數</th>
+                    <th>最後檢查時間</th>
+                    <th>狀態</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="sa-tbody">
+                  <tr><td colspan="6" class="muted">尚未加入任何傳統共享相簿連結</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==========================================================
+             TAB 4 (data-tab="google"): GOOGLE PHOTOS BACKUP & PICKER
+             ========================================================== -->
+        <section id="tab-google" class="tab-panel">
+          <div class="grid-2">
+            <div class="bento-card">
+              <div class="card-header">
+                <h2>1. Google Photos Picker 揀相拉回飛牛</h2>
+                <span id="gp-conn-pill" class="badge warn">未授權</span>
+              </div>
+              <p class="hint">
+                因應 Google API 規範，拉取手機直上 Google Photos 嘅相片可經官方 Picker 揀選。揀完後本插件會自動下載原檔去飛牛匯入目錄，同時自動直推上 iCloud Photos。
+              </p>
+              <div class="picker-box">
+                <button type="button" id="btn-start-picker" class="btn primary">打開 Google Photos Picker 揀相匯入</button>
+                <div id="picker-live-status" class="picker-status hidden"></div>
+              </div>
+            </div>
+
+            <div class="bento-card">
+              <div class="card-header">
+                <h2>2. Google Cloud OAuth 2.0 授權設定</h2>
+              </div>
+              <p class="hint">
+                喺 Google Cloud Console 啟用 <strong>Photos Library API</strong> 同 <strong>Photos Picker API</strong>，建立 OAuth Client，Redirect URI 填 <code>http://localhost:18680/oauth/google/callback</code>。
+              </p>
+              <div class="form-group">
+                <label for="gp-client-id">OAuth Client ID</label>
+                <input type="text" id="gp-client-id" placeholder="xxxxx.apps.googleusercontent.com" />
+              </div>
+              <div class="form-group">
+                <label for="gp-client-secret">OAuth Client Secret <span id="gp-secret-hint" class="muted"></span></label>
+                <input type="password" id="gp-client-secret" placeholder="留空代表保留目前已儲存嘅 Secret" />
+              </div>
+              <div class="form-group">
+                <label for="gp-redirect-uri">Redirect URI</label>
+                <input type="text" id="gp-redirect-uri" value="http://localhost:18680/oauth/google/callback" />
+              </div>
+
+              <div class="switch-list" style="margin-bottom:14px;">
+                <label class="switch-item" for="gp-auto-upload">
+                  <input type="checkbox" id="gp-auto-upload" class="ios-switch" checked />
+                  <span class="switch-copy">
+                    <strong>自動將飛牛同 iCloud 新相備份上 Google Photos</strong>
+                    <small>採用 <code>appendonly</code> 安全權限，自動過濾 Live 短片免洗版</small>
+                  </span>
+                </label>
+              </div>
+
+              <div class="btn-row">
+                <button type="button" id="btn-save-gp" class="btn">儲存憑證設定</button>
+                <button type="button" id="btn-oauth-url" class="btn primary">產生 Google 授權連結</button>
+                <button type="button" id="btn-gp-disconnect" class="btn danger ghost">解除綁定</button>
+              </div>
+
+              <div id="oauth-step2" class="oauth-paste-box">
+                <label for="gp-paste-url">局域網 NAS 免域名回調：喺新視窗同意授權後，若瀏覽器跳轉去 <code>http://localhost:18680/...</code> 顯示無法連線，請<strong>直接複製網址列整條 URL</strong> 貼落下面撳完成：</label>
+                <div class="row" style="margin-top:8px;">
+                  <input type="text" id="gp-paste-url" placeholder="貼上 http://localhost:18680/oauth/google/callback?code=..." />
+                  <button type="button" id="btn-oauth-exchange" class="btn primary">完成授權</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

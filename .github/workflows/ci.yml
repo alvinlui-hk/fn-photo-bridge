@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-pack:
+    name: Test, Lint & Verify FPK Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js (for ES Module syntax verification)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run full verification suite
+        run: |
+          chmod +x ./scripts/verify_release.sh ./build_fpk.sh
+          ./scripts/verify_release.sh
+
+      - name: Download official fnpack CLI & test-build .fpk
+        run: |
+          mkdir -p tools
+          curl -fsSL https://static2.fnnas.com/fnpack/fnpack-1.3.4-linux-amd64 -o tools/fnpack
+          chmod +x tools/fnpack
+          ./build_fpk.sh
+          python3 - <<'PY'
+          import tarfile
+          with tarfile.open("fn-photo-bridge.fpk", "r:*") as tf:
+              names = tf.getnames()
+              assert any(n.endswith("manifest") for n in names), names
+              assert any(n.endswith("app.tgz") for n in names), names
+              print("FPK archive verified:", names)
+          PY

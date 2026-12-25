@@ -1,0 +1,47 @@
+name: 🐛 Bug 回報 (Bug Report)
+description: 回報同步異常、縮圖顯示問題或介面錯誤（請勿貼出 Cookie / Secret 等私隱憑證）
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感謝回報！請先打開插件首頁右下角 **「系統資源與架構診斷」** 卡片，填寫以下環境資訊（**切勿貼出真實 Apple Cookie、密碼或 Google Client Secret**）。
+
+  - type: input
+    id: plugin_version
+    attributes:
+      label: 插件版本 (Plugin Version)
+      placeholder: "例如：v0.4.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: cpu_arch
+    attributes:
+      label: NAS CPU 硬體架構 (CPU Architecture)
+      options:
+        - x86_64 (x86)
+        - aarch64 / arm64 (arm)
+        - 其他 / 不確定
+    validations:
+      required: true
+
+  - type: input
+    id: fnos_version
+    attributes:
+      label: 飛牛 fnOS 系統版本 & 瀏覽器
+      placeholder: "例如：fnOS 1.2.x · Windows Chrome / iOS Safari"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 問題描述與重現步驟 (What happened & Steps to reproduce)
+      placeholder: |
+        1. 進入邊個分頁／執行咩操作...
+        2. 預期結果...
+        3. 實際發生錯誤或日誌訊息...
+    validations:
+      required: true

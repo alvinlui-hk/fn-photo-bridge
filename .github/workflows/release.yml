@@ -1,0 +1,83 @@
+name: Release FPK
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish fnOS .fpk Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify tests, syntax & tag version parity
+        env:
+          EXPECTED_TAG_VERSION: ${{ github.ref_name }}
+        run: |
+          chmod +x ./scripts/verify_release.sh ./build_fpk.sh
+          ./scripts/verify_release.sh
+
+      - name: Build fn-photo-bridge.fpk & SHA-256 checksums
+        run: |
+          mkdir -p tools dist
+          curl -fsSL https://static2.fnnas.com/fnpack/fnpack-1.3.4-linux-amd64 -o tools/fnpack
+          chmod +x tools/fnpack
+          ./build_fpk.sh
+          TAG="${GITHUB_REF_NAME}"
+          cp fn-photo-bridge.fpk "dist/fn-photo-bridge.fpk"
+          cp fn-photo-bridge.fpk "dist/fn-photo-bridge-${TAG}.fpk"
+          (cd dist && sha256sum fn-photo-bridge.fpk "fn-photo-bridge-${TAG}.fpk" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Extract version notes from CHANGELOG.md
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+          ver = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          txt = pathlib.Path("CHANGELOG.md").read_text("utf-8")
+          pattern = rf"## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=\n## \[|\Z)"
+          m = re.search(pattern, txt, re.S)
+          notes = (m.group(1).strip() if m else f"Release v{ver}").strip()
+          header = (
+              f"### 📦 飛牛 fnOS 手動安裝／升級包 (`v{ver}`)\n"
+              f"- 下載下方 **`fn-photo-bridge.fpk`**（或 `fn-photo-bridge-v{ver}.fpk`），於飛牛桌面 **「應用中心 ➔ 右上角手動安裝」** 上傳即可（舊版直接覆蓋升級，自動備份並保留全部設定與登入 Cookie）。\n\n---\n\n"
+          )
+          pathlib.Path("dist/RELEASE_NOTES.md").write_text(header + notes + "\n", encoding="utf-8")
+          PY
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              dist/fn-photo-bridge.fpk \
+              "dist/fn-photo-bridge-${TAG}.fpk" \
+              dist/SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              dist/fn-photo-bridge.fpk \
+              "dist/fn-photo-bridge-${TAG}.fpk" \
+              dist/SHA256SUMS.txt \
+              --title "PhotoBridge ${TAG}" \
+              --notes-file dist/RELEASE_NOTES.md
+          fi

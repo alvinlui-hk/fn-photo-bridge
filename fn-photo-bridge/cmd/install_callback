@@ -1,0 +1,39 @@
+#!/bin/bash
+set -u
+
+export PATH="/var/apps/python312/target/bin:${PATH}"
+
+APP_DEST="${TRIM_APPDEST:-$(cd "$(dirname "$0")/../app" && pwd)}"
+PKG_ETC="${TRIM_PKGETC:-${APP_DEST}/../_local_etc}"
+PKG_VAR="${TRIM_PKGVAR:-${APP_DEST}/../_local_var}"
+PKG_TMP="${TRIM_PKGTMP:-${APP_DEST}/../_local_tmp}"
+
+mkdir -p "${PKG_ETC}" "${PKG_VAR}" "${PKG_TMP}" "${PKG_VAR}/icloud_cookies"
+
+PY_BIN=""
+if [ -x "/var/apps/python312/target/bin/python3" ]; then
+    PY_BIN="/var/apps/python312/target/bin/python3"
+elif command -v python3 >/dev/null 2>&1; then
+    PY_BIN="$(command -v python3)"
+fi
+
+if [ -z "${PY_BIN}" ]; then
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        echo "缺少 python312 運行時，請先喺飛牛應用中心安裝 Python 3.12。" > "${TRIM_TEMP_LOGFILE}"
+    fi
+    exit 1
+fi
+
+"${PY_BIN}" "${APP_DEST}/server/main.py" \
+    --init-only \
+    --etc "${PKG_ETC}" \
+    --var "${PKG_VAR}" \
+    --tmp "${PKG_TMP}" \
+    --www "${APP_DEST}/www" || {
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        echo "初始化設定與 SQLite 對帳庫失敗。" > "${TRIM_TEMP_LOGFILE}"
+    fi
+    exit 1
+}
+
+exit 0
