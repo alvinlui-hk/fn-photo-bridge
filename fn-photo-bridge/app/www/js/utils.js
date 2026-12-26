@@ -40,6 +40,15 @@ export function fmtShortTime(isoStr) {
   return s.replace("T", " ").slice(0, 16);
 }
 
+export function fmtEpochNs(nsVal) {
+  const ns = Number(nsVal || 0);
+  if (!Number.isFinite(ns) || ns <= 0) return "";
+  const ms = ns > 1e15 ? Math.round(ns / 1e6) : ns > 1e12 ? Math.round(ns) : Math.round(ns * 1000);
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return "";
+  return fmtShortTime(d.toISOString());
+}
+
 export function extractFolderLabel(relPath) {
   const raw = String(relPath || "").replace(/\\/g, "/").trim();
   if (!raw || !raw.includes("/")) return "根目錄";
@@ -117,7 +126,7 @@ export function closeLightbox() {
   if (!modal) return;
   modal.classList.add("hidden");
   const img = $("lb-image");
-  if (img) img.src = "";
+  if (img) img.removeAttribute("src");
 }
 
 export function initLightbox() {
@@ -199,8 +208,13 @@ function renderLightboxSlide() {
         bRes.className = "btn small";
         bRes.textContent = "↩️ 救回飛牛";
         bRes.addEventListener("click", async () => {
-          closeLightbox();
-          await item.onRestore();
+          bRes.disabled = true;
+          try {
+            const ok = await item.onRestore();
+            if (ok !== false) closeLightbox();
+          } finally {
+            bRes.disabled = false;
+          }
         });
         actWrap.appendChild(bRes);
       }
@@ -210,8 +224,13 @@ function renderLightboxSlide() {
         bDel.className = "btn danger small";
         bDel.textContent = "🗑️ 刪 iCloud";
         bDel.addEventListener("click", async () => {
-          closeLightbox();
-          await item.onDelete();
+          bDel.disabled = true;
+          try {
+            const ok = await item.onDelete();
+            if (ok !== false) closeLightbox();
+          } finally {
+            bDel.disabled = false;
+          }
         });
         actWrap.appendChild(bDel);
       }

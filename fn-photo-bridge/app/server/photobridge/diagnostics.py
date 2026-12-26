@@ -206,7 +206,13 @@ def create_state_backup(
     backups_root.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     safe_label = "".join(c for c in label if c.isalnum() or c in ("-", "_"))[:24] or "auto"
-    snap_dir = backups_root / f"backup_{stamp}_{safe_label}_v{__version__}"
+    base_name = f"backup_{stamp}_{safe_label}_v{__version__}"
+    snap_dir = backups_root / base_name
+    if snap_dir.exists():
+        seq = 2
+        while (backups_root / f"{base_name}_{seq:02d}").exists():
+            seq += 1
+        snap_dir = backups_root / f"{base_name}_{seq:02d}"
     snap_dir.mkdir(parents=True, exist_ok=True)
 
     copied_files: List[str] = []

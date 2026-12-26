@@ -190,11 +190,16 @@ class BlackBoxDaemonHarness:
             cmd += extra_flags
         return cmd
 
-    def run_init_only(self, pre_upgrade_backup: bool = False) -> None:
-        flags = ["--init-only"]
+    def run_init_only(
+        self,
+        pre_upgrade_backup: bool = False,
+        apply_wizard_env: bool = False,
+        wizard_env: Optional[Dict[str, str]] = None,
+    ) -> None:
+        flags = ["--apply-wizard-env"] if apply_wizard_env else ["--init-only"]
         if pre_upgrade_backup:
             flags.append("--pre-upgrade-backup")
-        env = {**os.environ, "PB_FAST_RETRY": "1", **self.extra_env}
+        env = {**os.environ, "PB_FAST_RETRY": "1", **self.extra_env, **(wizard_env or {})}
         res = subprocess.run(self.build_cmd(flags), env=env, capture_output=True, timeout=15)
         if res.returncode != 0:
             raise AssertionError(f"--init-only failed: {res.stderr.decode('utf-8', 'replace')}")
@@ -419,6 +424,17 @@ class V050BlackBoxContractTestSuite(unittest.TestCase):
                 )
                 self.assertEqual(code_csrf, 403)
 
+                code_sfs_csrf, _, _ = harness.tcp_request(
+                    "POST",
+                    "/api/settings",
+                    body={"sync_interval_min": 45},
+                    headers={
+                        "X-Admin-Pin": "246810",
+                        "Sec-Fetch-Site": "cross-site",
+                    },
+                )
+                self.assertEqual(code_sfs_csrf, 403)
+
                 # 3) TCP fallback port MUST reject unauthenticated requests AND MUST NOT trust forged X-Trim-Isadmin!
                 code_no_pin, err_no_pin, _ = harness.tcp_request("GET", "/api/overview")
                 self.assertEqual(code_no_pin, 401)
@@ -437,8 +453,20 @@ class V050BlackBoxContractTestSuite(unittest.TestCase):
                 self.assertEqual(code_spoof, 401)
                 self.assertTrue(err_spoof.get("pin_required"))
 
+                # 3b) Unix Gateway Socket MUST fail closed (401/403) when X-Trim-* headers are missing!
+                c_raw_sock_get, err_raw_sock, _ = harness.unix_request(
+                    "GET", "/app/fn-photo-bridge/api/overview"
+                )
+                self.assertEqual(c_raw_sock_get, 401)
+                self.assertTrue(err_raw_sock.get("gateway_auth_required"))
+
+                c_raw_sock_post, _, _ = harness.unix_request(
+                    "POST", "/app/fn-photo-bridge/api/settings", body={"sync_interval_min": 15}
+                )
+                self.assertIn(c_raw_sock_post, (401, 403))
+
                 # 4) Unified Gateway Unix Socket: authenticated fnOS non-admin user reads WITHOUT PIN,
-                #    but is strictly blocked (403 admin_required) on all dangerous/admin mutations!
+                #    receives masked agent_token, and is strictly blocked (403) on all admin mutations!
                 code_gw_read, gw_ov, _ = harness.unix_request(
                     "GET",
                     "/app/fn-photo-bridge/api/overview",
@@ -450,7 +478,31 @@ class V050BlackBoxContractTestSuite(unittest.TestCase):
                 self.assertFalse(gw_ov["auth_context"]["is_admin"])
                 self.assertTrue(gw_ov["settings"]["security"]["has_pin"])
                 self.assertEqual(gw_ov["settings"]["security"]["admin_pin"], "")
-                self.assertEqual(gw_ov["settings"]["icloud_push_agent"]["agent_token"], orig_agent_tok)
+                self.assertTrue(gw_ov["settings"]["icloud_push_agent"]["has_agent_token"])
+                self.assertEqual(gw_ov["settings"]["icloud_push_agent"]["agent_token"], "")
+
+                _, gw_q_nonadmin, _ = harness.unix_request(
+                    "GET",
+                    "/app/fn-photo-bridge/api/icloud-queue",
+                    gateway_user=("1002", "family_member", False),
+                )
+                self.assertEqual(gw_q_nonadmin["agent_config"]["agent_token"], "")
+                self.assertTrue(gw_q_nonadmin["agent_config"]["has_agent_token"])
+
+                _, gw_ov_admin, _ = harness.unix_request(
+                    "GET",
+                    "/app/fn-photo-bridge/api/overview",
+                    gateway_user=("1000", "admin", True),
+                )
+                self.assertEqual(gw_ov_admin["settings"]["icloud_push_agent"]["agent_token"], orig_agent_tok)
+
+                c_pk_forbid, res_pk_forbid, _ = harness.unix_request(
+                    "GET",
+                    "/app/fn-photo-bridge/api/google/picker/status?session_id=S1",
+                    gateway_user=("1002", "family_member", False),
+                )
+                self.assertEqual(c_pk_forbid, 403)
+                self.assertTrue(res_pk_forbid.get("admin_required"))
 
                 # Thumbnail also works over Gateway without PIN
                 c_th_gw, th_bytes_gw, _ = harness.unix_request(
@@ -483,6 +535,15 @@ class V050BlackBoxContractTestSuite(unittest.TestCase):
                 )
                 self.assertEqual(c_webui_forbid, 403)
 
+                # Gateway admin visiting /app/fn-photo-bridge/icloud-webui (no slash) gets 302 -> .../icloud-webui/
+                c_webui_slash, _, webui_hdrs = harness.unix_request(
+                    "GET",
+                    "/app/fn-photo-bridge/icloud-webui",
+                    gateway_user=("1000", "admin", True),
+                )
+                self.assertEqual(c_webui_slash, 302)
+                self.assertEqual(webui_hdrs.get("location"), "/app/fn-photo-bridge/icloud-webui/")
+
                 # Gateway admin (X-Trim-Isadmin: true) CAN mutate settings & rotate agent token without PIN!
                 c_admin_ok, res_rot, _ = harness.unix_request(
                     "POST",
@@ -512,6 +573,36 @@ class V050BlackBoxContractTestSuite(unittest.TestCase):
                 )
                 self.assertEqual(c_cookie_th, 200)
 
+                # Invalid / zero / Unicode superscript asset_id on /api/media/thumb must return 400 (never 500)
+                for bad_q in ("asset_id=0", "del_id=0", "asset_id=%C2%B2", "asset_id=1&del_id=1", "size=xl&asset_id=1"):
+                    c_bad_th, _, _ = harness.tcp_request(
+                        "GET",
+                        f"/api/media/thumb?{bad_q}",
+                        headers={"Cookie": cookie_pair},
+                    )
+                    self.assertEqual(c_bad_th, 400, f"Expected 400 for query {bad_q}")
+
+                # Cookie auth is ONLY permitted on /api/media/thumb and /icloud-webui*, NEVER on JSON /api/overview!
+                c_cookie_json, _, _ = harness.tcp_request(
+                    "GET", "/api/overview", headers={"Cookie": cookie_pair}
+                )
+                self.assertEqual(c_cookie_json, 401)
+
+                # Rotating admin PIN immediately invalidates the old pb_pin_auth cookie
+                c_rot_pin, _, rot_hdrs = harness.tcp_request(
+                    "POST",
+                    "/api/settings",
+                    body={"security": {"admin_pin": "135790"}},
+                    headers={"X-Admin-Pin": "246810"},
+                )
+                self.assertEqual(c_rot_pin, 200)
+                c_stale_cookie, _, _ = harness.tcp_request(
+                    "GET",
+                    f"/api/media/thumb?asset_id={asset_id}&size=sm",
+                    headers={"Cookie": cookie_pair},
+                )
+                self.assertEqual(c_stale_cookie, 401)
+
                 for _ in range(15):
                     c_bad, _, _ = harness.tcp_request(
                         "GET", "/api/status", headers={"X-Admin-Pin": "000000"}
@@ -519,7 +610,7 @@ class V050BlackBoxContractTestSuite(unittest.TestCase):
                     self.assertIn(c_bad, (401, 429))
 
                 c_locked, res_locked, _ = harness.tcp_request(
-                    "GET", "/api/status", headers={"X-Admin-Pin": "246810"}
+                    "GET", "/api/status", headers={"X-Admin-Pin": "135790"}
                 )
                 self.assertEqual(c_locked, 429)
                 self.assertTrue(res_locked.get("locked"))
@@ -533,12 +624,20 @@ class V050BlackBoxContractTestSuite(unittest.TestCase):
 
             # Initialize schema via --init-only, then inject a crashed 'running' sync_run row
             harness.run_init_only(pre_upgrade_backup=True)
+            harness.run_init_only(
+                apply_wizard_env=True,
+                wizard_env={"wizard_sync_interval_min": "45"},
+            )
             conn = sqlite3.connect(str(harness.db_path))
             conn.execute(
                 "INSERT INTO sync_runs (trigger_type, status, started_at) VALUES ('scheduled', 'running', '2026-01-01T00:00:00+00:00')"
             )
             conn.commit()
             conn.close()
+            # Run 4 pre-upgrade backups against populated photobridge.db -> keep=3 retention!
+            for _ in range(4):
+                time.sleep(0.02)
+                harness.run_init_only(pre_upgrade_backup=True)
 
             harness.start()
             try:
@@ -548,10 +647,13 @@ class V050BlackBoxContractTestSuite(unittest.TestCase):
                 self.assertEqual(runs[0]["status"], "interrupted")
                 self.assertIsNotNone(runs[0]["finished_at"])
 
-                # Verify pre-upgrade backup snapshot is reported in /api/diagnostics
+                # Verify pre-upgrade backup keep=3 retention & SQLite backup file presence in /api/diagnostics
                 c_diag, diag, _ = harness.tcp_request("GET", "/api/diagnostics")
                 self.assertEqual(c_diag, 200)
-                self.assertGreaterEqual(len(diag.get("backups") or []), 1)
+                backups = diag.get("backups") or []
+                self.assertEqual(len(backups), 3)
+                self.assertIn("photobridge.db", backups[0]["files"])
+                self.assertIn("settings.json", backups[0]["files"])
 
                 # Seed 1 iCloud-origin photo + 1 local Live Photo pair (.JPG + short QuickTime .MOV)
                 (harness.icloud_dir / "IC_ORIGIN.JPG").write_bytes(b"\xff\xd8\xff\xe0ICLOUDORIG" * 25 + b"\xff\xd9")
@@ -589,6 +691,10 @@ class V050BlackBoxContractTestSuite(unittest.TestCase):
                 # Phase 2 External Agent REST protocol + Invariant #5 (CPLAsset ID isolated from companion .MOV)
                 _, ov, _ = harness.tcp_request("GET", "/api/overview")
                 agent_tok = ov["settings"]["icloud_push_agent"]["agent_token"]
+                self.assertEqual(ov["settings"]["sync_interval_min"], 45)
+                # Recent filmstrip excludes live_video companion .MOV
+                recent_roles = [a["live_role"] for a in (ov["stats"].get("recent_assets") or [])]
+                self.assertNotIn("live_video", recent_roles)
 
                 c_unauth, _, _ = harness.tcp_request("GET", "/api/v1/agent/icloud/pending")
                 self.assertEqual(c_unauth, 401)
@@ -604,6 +710,17 @@ class V050BlackBoxContractTestSuite(unittest.TestCase):
                 self.assertTrue(task["is_live_photo_pair"])
                 qid = int(task["queue_id"])
                 primary_id = int(task["primary_asset"]["id"])
+
+                # Agent token MUST NOT allow downloading an unqueued iCloud-origin asset!
+                ic_only_id = int(
+                    harness.query_db("SELECT id FROM media_assets WHERE filename = 'IC_ORIGIN.JPG'")[0]["id"]
+                )
+                c_unq_dl, _, _ = harness.tcp_request(
+                    "GET",
+                    f"/api/v1/agent/icloud/file/{ic_only_id}",
+                    headers={"Authorization": f"Bearer {agent_tok}"},
+                )
+                self.assertEqual(c_unq_dl, 403)
 
                 c_dl, dl_bytes, dl_hdrs = harness.tcp_request(
                     "GET",
@@ -636,6 +753,7 @@ class V050BlackBoxContractTestSuite(unittest.TestCase):
                     "SELECT * FROM media_assets WHERE filename = 'IMG_2026_HEVC.MOV'"
                 )[0]
                 self.assertEqual(p_after["icloud_local_id"], "CPLAsset-AGENT-01")
+                self.assertEqual(p_after["icloud_master_id"], "CPLMaster-AGENT-01")
                 self.assertIsNone(m_after["icloud_local_id"])
                 self.assertIsNone(m_after["icloud_master_id"])
             finally:
@@ -1103,7 +1221,11 @@ class V050BlackBoxContractTestSuite(unittest.TestCase):
                     self.assertEqual(push_res["uploaded"], 1)
                     self.assertEqual(len(state["put_assets"]), 1)
 
-                    # Legacy Shared Album add (HTTP 330 redirect #14) & remove
+                    c_retry_push, rp_res, _ = harness.tcp_request("POST", "/api/icloud/retry-failed-push")
+                    self.assertEqual(c_retry_push, 200)
+                    self.assertEqual(rp_res["reset_count"], 0)
+
+                    # Legacy Shared Album add (HTTP 330 redirect #14), manual sync, & remove
                     c_sa, sa_res, _ = harness.tcp_request(
                         "POST",
                         "/api/shared-albums/add",
@@ -1112,6 +1234,11 @@ class V050BlackBoxContractTestSuite(unittest.TestCase):
                     self.assertEqual(c_sa, 200)
                     self.assertTrue(state["sa_330_redirected"])
                     self.assertEqual(sa_res["sync_result"]["newly_downloaded"], 1)
+
+                    c_sa_sync, sa_sync_res, _ = harness.tcp_request("POST", "/api/shared-albums/sync")
+                    self.assertEqual(c_sa_sync, 200)
+                    self.assertEqual(sa_sync_res["streams_checked"], 1)
+                    self.assertEqual(sa_sync_res["newly_downloaded"], 0)
                     # Wait for the async scan kicked off by shared-albums/add to settle
                     time.sleep(0.25)
                     harness.trigger_sync_and_wait()
@@ -1135,21 +1262,33 @@ class V050BlackBoxContractTestSuite(unittest.TestCase):
                         try:
                             harness.trigger_sync_and_wait()
                             self.assertEqual(len(harness.query_db("SELECT del_id FROM icloud_delete_queue")), 0)
+                            jan_missing = harness.query_db(
+                                "SELECT is_missing FROM media_assets WHERE abs_path = ?", (str(jan_p.resolve()),)
+                            )[0]["is_missing"]
+                            self.assertEqual(jan_missing, 0)
                         finally:
                             locked_dir.chmod(0o755)
 
-                    # Invariant #9: Root empty (unmounted drive protection when >= 5 tracked files drop to 0)
+                    # Invariant #9: Unmounted / missing root directory (!exists) AND empty mountpoint
+                    # MUST trigger root_empty circuit breaker (even if another root has normal changes!)
                     backup_hold = Path(td) / "hold_unmount"
                     harness.icloud_dir.rename(backup_hold)
-                    harness.icloud_dir.mkdir(parents=True, exist_ok=True)
                     try:
+                        harness.trigger_sync_and_wait()
+                        _, q_cb_missing, _ = harness.tcp_request("GET", "/api/icloud-queue")
+                        self.assertEqual(q_cb_missing["circuit_breaker"]["reason"], "root_empty")
+                        self.assertGreater(len(q_cb_missing["circuit_breaker"]["sample_assets"]), 0)
+                        self.assertEqual(q_cb_missing["delete_total"], 0)
+
+                        harness.icloud_dir.mkdir(parents=True, exist_ok=True)
                         harness.trigger_sync_and_wait()
                         _, q_cb_empty, _ = harness.tcp_request("GET", "/api/icloud-queue")
                         self.assertEqual(q_cb_empty["circuit_breaker"]["reason"], "root_empty")
                         self.assertGreater(len(q_cb_empty["circuit_breaker"]["sample_assets"]), 0)
                         self.assertEqual(q_cb_empty["delete_total"], 0)
                     finally:
-                        harness.icloud_dir.rmdir()
+                        if harness.icloud_dir.exists():
+                            harness.icloud_dir.rmdir()
                         backup_hold.rename(harness.icloud_dir)
                     harness.trigger_sync_and_wait()
 
@@ -1232,7 +1371,22 @@ class V050BlackBoxContractTestSuite(unittest.TestCase):
                         )
                         self.assertEqual(c_del_th, 200)
                     self.assertEqual(del_th_bytes, mock_thumb_jpg)
-                    self.assertIn(del_th_hdrs.get("x-thumb-tier"), ("tier1_icloud", "disk_cache"))
+                    self.assertIn(del_th_hdrs.get("x-thumb-tier"), ("tier1_icloud", "cache"))
+
+                    # Second fetch hits disk cache ("cache") & honors If-None-Match -> 304 Not Modified!
+                    c_del_th2, _, del_th_hdrs2 = harness.tcp_request(
+                        "GET", f"/api/media/thumb?del_id={by_name['_88.HEIC']}&size=sm"
+                    )
+                    self.assertEqual(c_del_th2, 200)
+                    self.assertEqual(del_th_hdrs2.get("x-thumb-tier"), "cache")
+                    etag_val = del_th_hdrs2.get("etag")
+                    self.assertTrue(etag_val)
+                    c_304, _, _ = harness.tcp_request(
+                        "GET",
+                        f"/api/media/thumb?del_id={by_name['_88.HEIC']}&size=sm",
+                        headers={"If-None-Match": etag_val},
+                    )
+                    self.assertEqual(c_304, 304)
 
                     # v0.5.0 Batch Restore: restore IMG_0001.JPG (offline hardlink rescue) + IMG_LIVE9.HEIC (with companion .MOV!)
                     c_bres, bres, _ = harness.unix_request(
@@ -1499,6 +1653,26 @@ class V050BlackBoxContractTestSuite(unittest.TestCase):
                     )
                     self.assertEqual(len(picker_q), 1)
                     self.assertEqual(picker_q[0]["status"], "pending")
+
+                    # 4) Verify retry-failed, disconnect, and manual POST /api/google/oauth/exchange flow
+                    c_gr, gr_res, _ = harness.tcp_request("POST", "/api/google/retry-failed")
+                    self.assertEqual(c_gr, 200)
+                    self.assertEqual(gr_res["reset_count"], 0)
+
+                    c_disc_gp, disc_gp, _ = harness.tcp_request("POST", "/api/google/oauth/disconnect")
+                    self.assertEqual(c_disc_gp, 200)
+                    self.assertFalse(disc_gp["google"]["authorized"])
+
+                    c_st2, oa2, _ = harness.tcp_request("POST", "/api/google/oauth/start")
+                    self.assertEqual(c_st2, 200)
+                    pasted_cb = (
+                        f"http://localhost:18680/oauth/google/callback?code=AUTH999&state={urllib.parse.quote(oa2['state'])}"
+                    )
+                    c_ex, ex_res, _ = harness.tcp_request(
+                        "POST", "/api/google/oauth/exchange", body={"code_or_url": pasted_cb}
+                    )
+                    self.assertEqual(c_ex, 200)
+                    self.assertTrue(ex_res["google"]["authorized"])
                 finally:
                     harness.stop()
         finally:

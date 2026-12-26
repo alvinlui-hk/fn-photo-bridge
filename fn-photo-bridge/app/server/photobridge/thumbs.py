@@ -454,6 +454,29 @@ class ThumbService:
                 pdel = self.db.get_pending_delete_by_path(str(arow.get("abs_path") or ""))
                 if pdel and pdel.get("quarantine_path") and Path(pdel["quarantine_path"]).is_file():
                     local_file = Path(pdel["quarantine_path"])
+            if local_file is None and arow.get("root_dir"):
+                # During circuit-breaker lock (before quarantine staging), check intact Albums/ hardlinks
+                albums_dir = Path(str(arow["root_dir"])) / "Albums"
+                if albums_dir.is_dir():
+                    exp_sz = int(arow.get("file_size") or 0)
+                    stem = Path(filename).stem
+                    suf = Path(filename).suffix
+                    try:
+                        for sub in albums_dir.iterdir():
+                            if not sub.is_dir():
+                                continue
+                            cand = sub / filename
+                            if cand.is_file() and (not exp_sz or cand.stat().st_size == exp_sz):
+                                local_file = cand
+                                break
+                            for col_cand in sub.glob(f"{stem}_*{suf}"):
+                                if col_cand.is_file() and (not exp_sz or col_cand.stat().st_size == exp_sz):
+                                    local_file = col_cand
+                                    break
+                            if local_file is not None:
+                                break
+                    except OSError:
+                        pass
 
             is_ic = (
                 arow.get("origin_source") == "icloud"

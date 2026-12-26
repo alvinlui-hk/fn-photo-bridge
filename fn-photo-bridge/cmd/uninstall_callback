@@ -6,11 +6,16 @@ PKG_VAR="${TRIM_PKGVAR:-}"
 
 if [ "${wizard_purge_ledger:-false}" = "true" ]; then
     if [ -n "${PKG_ETC}" ] && [ -d "${PKG_ETC}" ]; then
-        rm -f "${PKG_ETC}/settings.json" "${PKG_ETC}/google_tokens.json"
+        rm -f "${PKG_ETC}/settings.json" "${PKG_ETC}/google_tokens.json" "${PKG_ETC}/google_pkce_state.json"
     fi
     if [ -n "${PKG_VAR}" ] && [ -d "${PKG_VAR}" ]; then
         rm -f "${PKG_VAR}/photobridge.db" "${PKG_VAR}/photobridge.db-wal" "${PKG_VAR}/photobridge.db-shm"
-        rm -rf "${PKG_VAR}/icloud_cookies"
+        rm -rf \
+            "${PKG_VAR}/icloud_cookies" \
+            "${PKG_VAR}/cloudkit_cookie_cache" \
+            "${PKG_VAR}/backups" \
+            "${PKG_VAR}/pending_delete_trash" \
+            "${PKG_VAR}/thumb_cache"
     fi
 fi
 

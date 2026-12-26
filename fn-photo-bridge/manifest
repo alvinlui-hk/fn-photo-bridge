@@ -1,5 +1,5 @@
 appname                    = fn-photo-bridge
-version                    = 0.5.0
+version                    = 0.5.1
 display_name               = 相片三方同步中樞
 desc                       = 飛牛相冊 × iCloud Photos × Google Photos 全功能雙向同步中樞。支援純飛牛免 Mac 自動回推新相上 iCloud、飛牛改相新舊並存同步、飛牛刪相半自動審批移入 iCloud 最近刪除（配防誤刪熔斷與一鍵救回）、原檔+執相雙版本、共享相簿/共享圖庫及 Google Photos 雙向橋接。
 platform                   = all
@@ -15,4 +15,4 @@ service_port               = 18680
 checkport                  = true
 ctl_stop                   = true
 disable_authorization_path = false
-changelog                  = 0.5.0 UI 完工與統一網關版：1) 全新「待刪審批相片畫廊」（縮圖網格／列表切換、高清 Lightbox 鍵盤與手機左右掃翻頁、底部毛玻璃多選批次救回／刪除／忽略操作欄、防誤刪熔斷受影響相片縮圖預覽、滾動分頁懶加載）；2) 全站無長表單化：iCloud 即按即存滑動開關大卡 + 共享相簿卡片牆、右側滑出設定抽屜（目錄／安全／高級參數／日誌）及 Google OAuth 3 步設定精靈抽屜；3) 整合飛牛統一網關 Unix Socket（飛牛桌面 iframe 免 PIN 直開，管理操作強制校驗 X-Trim-Isadmin: true，保留 18680 端口後備）；4) CloudKit 直連秒速偵測共享圖庫，並完成黑盒 HTTP API 契約測試與資料庫規格凍結。
+changelog                  = 0.5.1 深度審查安全加固與介面精修版：1) 加固飛牛統一網關 Unix Socket 為預設拒絕 (Fail-Closed)、遮罩非管理員檢視下之 Agent Token、限制外部 Agent 原檔下載只限活動佇列並補齊 icloud_master_identifier 回寫；2) 修復首頁圓環統計卡 CSS 置中、900px 飛牛視窗橫向拓撲與版本膠囊顯示、骨架屏流光載入，並支援統一網關非管理員唯讀 UI 鎖定；3) 修復內嵌 Apple ID 密碼／2FA 彈出輪詢與實時下載進度流光、CloudKit 倒序優先 (DESCENDING) 索引、目錄卸載與多目錄防誤刪熔斷保護，以及滑動開關變更自動重啟 icloudpd；4) 修復待刪畫廊跨分頁勾選保留、Google OAuth 精靈防攔截授權連結顯示與 100% 凍結 API/DB 契約測試對齊。

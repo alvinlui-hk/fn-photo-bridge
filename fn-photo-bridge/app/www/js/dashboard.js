@@ -92,7 +92,11 @@ export function renderRuntimeHeaderAndTopology(
     if (rt.circuit_breaker) {
       dashBanner.classList.remove("hidden");
       dashBanner.classList.add("danger-banner");
-      dashBannerTxt.textContent = `防誤刪熔斷已觸發：單次偵測到 ${rt.circuit_breaker.missing_count} 張相片消失（超過上限 ${rt.circuit_breaker.limit} 張），請前往確認！`;
+      if (rt.circuit_breaker.reason === "root_empty") {
+        dashBannerTxt.textContent = `🛑 硬碟防誤刪保護已啟動：目錄 ${rt.circuit_breaker.root_dir || ""} 內全部 ${rt.circuit_breaker.missing_count} 個檔案無法讀取（疑似未掛載），已自動鎖死刪除同步！`;
+      } else {
+        dashBannerTxt.textContent = `防誤刪熔斷已觸發：單次偵測到 ${rt.circuit_breaker.missing_count} 張相片消失（超過上限 ${rt.circuit_breaker.limit} 張），請前往確認！`;
+      }
     } else if (pendingDel > 0) {
       dashBanner.classList.remove("hidden");
       dashBanner.classList.remove("danger-banner");
