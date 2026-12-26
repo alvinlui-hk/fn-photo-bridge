@@ -7,6 +7,10 @@ let activeDrawerId = null;
 let gpWizardStep = 1;
 let onSettingsSaved = () => {};
 
+export function isAnyDrawerOpen() {
+  return Boolean(activeDrawerId);
+}
+
 export function initDrawers({ onSaved }) {
   if (typeof onSaved === "function") {
     onSettingsSaved = onSaved;
@@ -164,10 +168,13 @@ export function initDrawers({ onSaved }) {
       const res = await api("api/google/oauth/start", { method: "POST", body: {} });
       const linkBox = $("gp-auth-link-box");
       linkBox.classList.remove("hidden");
-      linkBox.innerHTML = `如瀏覽器攔截新視窗，請直接點擊：<a href="${esc(res.auth_url)}" target="_blank" rel="noopener">喺新分頁打開 Google OAuth 授權頁面 ↗</a>`;
-      window.open(res.auth_url, "_blank", "noopener");
-      showToast("已開啟 Google 授權頁！同意權限後請進入第 3 步。");
-      setGoogleWizardStep(3);
+      linkBox.innerHTML = `✅ 授權連結已產生！如新視窗被瀏覽器攔截，請直接點擊：<a href="${esc(res.auth_url)}" target="_blank" rel="noopener"><strong>喺新分頁打開 Google OAuth 授權頁面 ↗</strong></a><br><span class="muted">喺新分頁撳「允許」後，請點下方「已同意授權 ➔ 第 3 步」貼上回調網址。</span>`;
+      const popup = window.open(res.auth_url, "_blank", "noopener");
+      if (popup) {
+        showToast("已開啟 Google 授權頁！同意權限後請撳「已同意授權 ➔ 第 3 步」。");
+      } else {
+        showToast("瀏覽器攔截咗自動彈窗，請直接點擊抽屜內嘅藍色授權連結 ↗");
+      }
     } catch (err) {
       showToast(err.message);
     }
@@ -357,7 +364,10 @@ export function hydrateDrawers(cfg = {}, fnosPaths = {}, authCtx = {}) {
 }
 
 function updateCurlPreview(token) {
-  const origin = window.location.origin;
+  const isGatewayPath = window.location.pathname.includes("/app/fn-photo-bridge");
+  const origin = isGatewayPath
+    ? `http://${window.location.hostname || "NAS_IP"}:18680`
+    : window.location.origin;
   $("p2-curl-example").textContent =
     `# 1) 拉取待補推任務：\n` +
     `curl -H "Authorization: Bearer ${token}" "${origin}/api/v1/agent/icloud/pending?limit=5"\n\n` +

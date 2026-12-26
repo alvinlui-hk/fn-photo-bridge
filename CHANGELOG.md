@@ -5,6 +5,32 @@ This project adheres to [Semantic Versioning](https://semver.org/lang/zh-TW/).
 
 ---
 
+## [0.5.1] - 2026-12-26
+
+### Security & Gateway Hardening
+- **統一網關 Unix Socket (`app.sock`) 改為 Fail-Closed 預設拒絕並隔離非管理員敏感欄位**：
+  - 當請求經 `app.sock` 進入但缺少飛牛網關 `X-Trim-Userid` / `X-Trim-Username` 標頭時，嚴格返回 `401 Unauthorized`（不再回退至無 PIN 開放模式）；
+  - 非管理員飛牛帳號（`X-Trim-Isadmin != true`）讀取 `GET /api/overview` 與 `GET /api/icloud-queue` 時自動遮罩 `icloud_push_agent.agent_token` 與 `icloud.recent_logs`，並禁止非管理員呼叫會觸發落盤匯入之 `GET /api/google/picker/status`（返回 `403`）；
+  - `GET /api/v1/agent/icloud/file/<asset_id>` 新增佇列狀態校驗，僅允許下載處於 `pending` / `claimed` 狀態之待推資產；
+  - 加固 `/icloud-webui` 反向代理：精確路徑匹配、`302` 補齊尾斜線、轉發 `Cookie` / `Set-Cookie`、重寫 `http://127.0.0.1:8080` 絕對跳轉並防止破壞 `//` 協議相對網址，同時兼容局域網純 HTTP 飛牛網關表單提交。
+
+### Fixed & Improved
+- **修復內嵌 Apple ID 密碼／2FA 驗證卡自動彈出、`iCloud ➔ 飛牛` 實時流光進度與滑動開關即時生效**：
+  - `ICloudPullManager.status()` 由 `live_auth` 即時合成 `download_progress`，`/api/status` 同步回傳 `auth_state`，令啟動守護進程或提交密碼後無需手動按 F5 即可自動彈出密碼／6 位數 2FA 卡片並驅動首頁拓撲流光；
+  - iCloud 卡片新增「設定 Apple ID / 啟用託管」一鍵引導掣，且於 `icloudpd` 運行期間切換 `original + adjusted` 或「iOS 16+ 共享圖庫」開關時自動平滑重啟守護進程令新參數即時生效；
+  - 修正 `icloud_cloudkit.py` 輕量資產索引查詢方向為 `"DESCENDING"`（最新相片優先），確保首 200 張最新相片秒速回填首頁縮圖。
+- **修復目錄卸載／多目錄防誤刪熔斷覆寫及離線相簿縮圖回退**：
+  - 當監聽目錄本身不存在／未掛載或無權限讀取時，立即觸發 `root_empty` 紅色熔斷警示卡並展示受影響相片縮圖（自動過濾 Live Photo 重複短片縮圖）；修復多監聽目錄下正常小量刪除覆寫清零另一目錄 `root_empty` 警報嘅問題；
+  - 熔斷鎖定期間 `thumbs.py` 自動檢索 `Albums/` 尚存硬連結提供本地高清縮圖，並於背景雲端索引完成後動態更新熔斷樣本之 `icloud_master_id`。
+- **修復首頁圓環統計卡 CSS、~900px 飛牛桌面視窗排版、待刪畫廊跨頁勾選與 Google 精靈彈窗連結**：
+  - 對齊首頁 3 張 SVG 圓環卡 `.ring-pct` / `.ring-copy` / `.kpi-main` 置中樣式、補齊首頁膠卷與待刪畫廊載入骨架屏流光（Skeleton Shimmer），並優化 `900px` 飛牛 `iframe` 視窗下之橫向三方拓撲與頂欄版本號顯示；
+  - 修復待刪畫廊載入第 2+ 頁後背景輪詢／單項操作重置分頁並清空跨頁勾選嘅問題、加入篩選切換序號防競態、優先以 `mtime_ns` 顯示相片拍攝時間、補齊單張「忽略」二次確認，並修正 Lightbox 內取消刪除確認時提前關閉預覽窗嘅問題；
+  - 修正 Google OAuth 3 步精靈第 2 步點擊產生授權連結後過早隱藏防攔截手動連結嘅問題，並為統一網關非管理員訪客自動啟用全站唯讀鎖定介面。
+- **100% 對齊 `v0.5.1+` 凍結規格與黑盒契約測試（為 `v0.6.0` Rust 引擎鋪平道路）**：
+  - 修復 `POST /api/v1/agent/icloud/ack` 漏傳 `icloud_master_identifier` 參數及非 ASCII 數字查詢參數異常；將 [docs/API_AND_DB_SPEC_V05.md](./docs/API_AND_DB_SPEC_V05.md) 與實作及 [tests/test_v050_api_contract.py](./tests/test_v050_api_contract.py) 逐欄位 1:1 對齊，並補齊卸載徹底清理（含 `cloudkit_cookie_cache` 與 `backups/`）。
+
+---
+
 ## [0.5.0] - 2026-12-26
 
 ### Added

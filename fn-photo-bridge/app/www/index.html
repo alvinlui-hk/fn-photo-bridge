@@ -28,7 +28,7 @@
       <button type="button" id="btn-lb-prev" class="lb-nav lb-prev" aria-label="上一張">‹</button>
       <button type="button" id="btn-lb-next" class="lb-nav lb-next" aria-label="下一張">›</button>
       <div class="lb-stage">
-        <img id="lb-image" src="" alt="相片預覽" />
+        <img id="lb-image" alt="相片預覽" />
       </div>
       <div class="lb-caption">
         <div class="lb-title-row">
@@ -331,7 +331,7 @@
         <div class="brand-copy">
           <div class="brand-title-row">
             <span class="brand-name">相片同步中樞</span>
-            <span id="app-version" class="ver-pill">v0.5.0</span>
+            <span id="app-version" class="ver-pill">v0.5.1</span>
           </div>
           <span class="brand-sub">fnOS × iCloud × Google</span>
         </div>
@@ -387,7 +387,10 @@
     <div class="workspace">
       <header class="topbar">
         <div class="topbar-title">
-          <h1 id="page-heading">總覽與三方動態</h1>
+          <div class="topbar-heading-row">
+            <h1 id="page-heading">總覽與三方動態</h1>
+            <span id="topbar-ver-pill" class="ver-pill mobile-ver-pill">v0.5.1</span>
+          </div>
           <p id="page-subheading" class="subtitle">飛牛相冊 × iCloud Photos × Google Photos 視覺化增量對帳中樞</p>
         </div>
         <div class="top-actions">
@@ -565,7 +568,10 @@
               <button type="button" id="btn-retry-failed" class="btn ghost small">重試失敗 Google 上傳</button>
             </div>
             <div id="recent-filmstrip" class="filmstrip-grid">
-              <div class="empty-state">正在載入最新入庫相片縮圖...</div>
+              <div class="skeleton-card" aria-hidden="true"><div class="skeleton-thumb shimmer"></div><div class="skeleton-line shimmer"></div></div>
+              <div class="skeleton-card" aria-hidden="true"><div class="skeleton-thumb shimmer"></div><div class="skeleton-line shimmer"></div></div>
+              <div class="skeleton-card" aria-hidden="true"><div class="skeleton-thumb shimmer"></div><div class="skeleton-line shimmer"></div></div>
+              <div class="skeleton-card" aria-hidden="true"><div class="skeleton-thumb shimmer"></div><div class="skeleton-line shimmer"></div></div>
             </div>
           </div>
 
@@ -696,7 +702,7 @@
                   <button type="button" id="btn-view-list" class="seg-btn" title="詳細列表視圖">列表</button>
                 </div>
 
-                <button type="button" id="btn-del-toggle-select-all" class="btn small">全選待審</button>
+                <button type="button" id="btn-del-toggle-select-all" class="btn small">全選本頁待審</button>
                 <button type="button" id="btn-del-approve-all" class="btn primary small">全部確認刪 iCloud</button>
                 <button type="button" id="btn-refresh-queue" class="btn ghost small">刷新</button>
               </div>
@@ -704,7 +710,9 @@
 
             <!-- Grid View -->
             <div id="del-gallery-grid" class="del-gallery-grid">
-              <div class="empty-state">正在載入待刪審批相片畫廊...</div>
+              <div class="skeleton-card" aria-hidden="true"><div class="skeleton-thumb shimmer"></div><div class="skeleton-line shimmer"></div></div>
+              <div class="skeleton-card" aria-hidden="true"><div class="skeleton-thumb shimmer"></div><div class="skeleton-line shimmer"></div></div>
+              <div class="skeleton-card" aria-hidden="true"><div class="skeleton-thumb shimmer"></div><div class="skeleton-line shimmer"></div></div>
             </div>
 
             <!-- Switchable List View -->
@@ -803,6 +811,7 @@
               </div>
 
               <div class="btn-row">
+                <button type="button" id="btn-ic-setup-apple-id" class="btn primary small hidden">設定 Apple ID / 啟用託管</button>
                 <button type="button" id="btn-start-ic-daemon" class="btn primary small">啟動託管 icloudpd</button>
                 <button type="button" id="btn-stop-ic-daemon" class="btn danger ghost small hidden">停止進程</button>
                 <button type="button" id="btn-ic-resume-now" class="btn small hidden">立即檢查新相</button>

@@ -122,6 +122,19 @@ class SyncEngine:
             if total > 0:
                 ratio = min(1.0, done / total)
                 pct = min(99, max(pct, int(round(pct + ratio * 10))))
+        cb_snapshot = self._circuit_breaker_tripped
+        if isinstance(cb_snapshot, dict):
+            samples = cb_snapshot.get("sample_assets")
+            if isinstance(samples, list) and any(not a.get("icloud_master_id") for a in samples):
+                refreshed_samples = []
+                for a in samples:
+                    if not a.get("icloud_master_id") and a.get("asset_id"):
+                        fresh = self.db.get_asset_by_id(int(a["asset_id"]))
+                        if fresh and fresh.get("icloud_master_id"):
+                            a = {**a, "icloud_master_id": fresh["icloud_master_id"]}
+                    refreshed_samples.append(a)
+                cb_snapshot = {**cb_snapshot, "sample_assets": refreshed_samples}
+                self._circuit_breaker_tripped = cb_snapshot
         return {
             "is_syncing": self._is_syncing,
             "current_phase": self._current_phase,
@@ -134,7 +147,7 @@ class SyncEngine:
             "items_per_sec": items_per_sec,
             "active_flow": flow_dir if self._is_syncing else "idle",
             "last_sync_epoch": self._last_sync_ts,
-            "circuit_breaker": self._circuit_breaker_tripped,
+            "circuit_breaker": cb_snapshot,
             "is_indexing_icloud": self._is_indexing_icloud,
             "last_icloud_index_epoch": self._last_icloud_index_ts,
             "last_icloud_index_error": self._last_icloud_index_error,
@@ -451,21 +464,25 @@ class SyncEngine:
             seen_sha256s: set[str] = set()
             seen_count_by_eff_root: Dict[str, int] = defaultdict(int)
             mounted_eff_roots: set[str] = set()
+            unmounted_roots: List[str] = []
             unreadable_subtrees: List[str] = []
             by_parent_dir: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
 
             for root_path, root_origin in roots:
                 if not root_path.exists():
+                    unmounted_roots.append(str(root_path))
                     warnings.append(f"目錄未掛載或不存在（已觸發防誤刪跳過）：{root_path}")
                     continue
                 try:
                     os.listdir(str(root_path))
                 except PermissionError:
+                    unmounted_roots.append(str(root_path))
                     warnings.append(
                         f"目錄無讀寫權限（請去飛牛「應用中心 → 相片三方同步中樞 → 設置 → 文件夾權限」添加此目錄並設為讀寫）：{root_path}"
                     )
                     continue
                 except OSError as exc:
+                    unmounted_roots.append(str(root_path))
                     warnings.append(f"無法讀取目錄 {root_path}：{exc}")
                     continue
 
@@ -618,6 +635,7 @@ class SyncEngine:
             self._enter_phase("reconciling_deletions")
             self._reconcile_missing_assets(
                 mounted_eff_roots=mounted_eff_roots,
+                unmounted_roots=unmounted_roots,
                 seen_paths=seen_paths,
                 seen_sha256s=seen_sha256s,
                 unreadable_subtrees=unreadable_subtrees,
@@ -759,6 +777,7 @@ class SyncEngine:
         self,
         *,
         mounted_eff_roots: set[str],
+        unmounted_roots: Optional[List[str]] = None,
         seen_paths: set[str],
         seen_sha256s: set[str],
         unreadable_subtrees: List[str],
@@ -772,6 +791,21 @@ class SyncEngine:
     ) -> None:
         eligible_deletes: List[Tuple[Dict[str, Any], Optional[Dict[str, Any]]]] = []
         root_empty_tripped = False
+
+        for um_root in unmounted_roots or []:
+            um_active = self.db.list_active_assets_for_root(um_root)
+            if um_active and not bypass_cb:
+                root_empty_tripped = True
+                um_display = [r for r in um_active if r.get("live_role") != "live_video"] or um_active
+                self._circuit_breaker_tripped = {
+                    "reason": "root_empty",
+                    "missing_count": len(um_active),
+                    "limit": cb_limit,
+                    "root_dir": um_root,
+                    "sample_filenames": [r["filename"] for r in um_display[:5]],
+                    "sample_assets": self._format_cb_sample_assets(um_display[:12]),
+                    "detected_at": time.time(),
+                }
 
         for root_str in sorted(mounted_eff_roots):
             active_rows = self.db.list_active_assets_for_root(root_str)
@@ -790,13 +824,14 @@ class SyncEngine:
             # Guard against unmounted/wiped folder when >= 5 tracked files vanish to 0 files
             if seen_count_by_eff_root.get(root_str, 0) == 0 and len(active_rows) >= 5 and not bypass_cb:
                 root_empty_tripped = True
+                empty_display = [r for r in missing_rows if r.get("live_role") != "live_video"] or missing_rows
                 self._circuit_breaker_tripped = {
                     "reason": "root_empty",
                     "missing_count": len(missing_rows),
                     "limit": cb_limit,
                     "root_dir": root_str,
-                    "sample_filenames": [r["filename"] for r in missing_rows[:5]],
-                    "sample_assets": self._format_cb_sample_assets(missing_rows[:12]),
+                    "sample_filenames": [r["filename"] for r in empty_display[:5]],
+                    "sample_assets": self._format_cb_sample_assets(empty_display[:12]),
                     "detected_at": time.time(),
                 }
                 warnings.append(
@@ -869,7 +904,8 @@ class SyncEngine:
             )
             return
 
-        self._circuit_breaker_tripped = None
+        if not root_empty_tripped:
+            self._circuit_breaker_tripped = None
         for primary_row, comp_row in eligible_deletes:
             _, rescued_primary = self._cleanup_album_links(
                 ic_watch_root,

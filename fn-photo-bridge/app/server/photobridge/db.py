@@ -1344,6 +1344,19 @@ class LedgerDB:
                 (quarantine_path, companion_quarantine_path, del_id),
             )
 
+    def is_asset_in_active_push_queue(self, asset_id: int) -> bool:
+        with self.read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM icloud_push_queue
+                WHERE (primary_asset_id = ? OR companion_asset_id = ?)
+                  AND status IN ('pending', 'claimed')
+                LIMIT 1
+                """,
+                (int(asset_id), int(asset_id)),
+            ).fetchone()
+            return row is not None
+
     def list_icloud_delete_queue(
         self,
         status_filter: Optional[str] = None,
@@ -1803,6 +1816,12 @@ class LedgerDB:
                     "SELECT origin_source, COUNT(*) AS c FROM media_assets WHERE is_missing = 0 GROUP BY origin_source"
                 ).fetchall()
             }
+            by_ic_status = {
+                r["icloud_status"]: int(r["c"])
+                for r in conn.execute(
+                    "SELECT icloud_status, COUNT(*) AS c FROM media_assets WHERE is_missing = 0 GROUP BY icloud_status"
+                ).fetchall()
+            }
             by_ic_queue = {
                 r["status"]: int(r["c"])
                 for r in conn.execute(
@@ -1861,6 +1880,8 @@ class LedgerDB:
                 "icloud_indexed_at": ic_idx["last_at"],
                 "gphotos_counts": by_gp,
                 "origin_counts": by_origin,
+                "by_origin": by_origin,
+                "icloud_status_counts": by_ic_status,
                 "icloud_queue_counts": by_ic_queue,
                 "icloud_delete_counts": by_ic_del,
                 "recent_runs": recent_runs,

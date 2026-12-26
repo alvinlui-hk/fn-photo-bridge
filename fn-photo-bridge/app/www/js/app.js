@@ -9,10 +9,11 @@ import {
 import {
   hydrateDrawers,
   initDrawers,
+  isAnyDrawerOpen,
   openGoogleWizardDrawer,
   openSettingsDrawer,
 } from "./drawers.js";
-import { initDeletionGallery, refreshQueue } from "./gallery.js";
+import { initDeletionGallery, refreshQueue, setGalleryReadOnly } from "./gallery.js";
 import {
   $,
   esc,
@@ -41,9 +42,66 @@ let pollTimer = null;
 let activePickerTimer = null;
 let lastKnownSyncEpoch = null;
 let lastKnownPendingDel = null;
+let lastKnownICloudAuthState = "";
 let wasIndexingICloud = false;
 let earlyIndexFilmstripReloaded = false;
 let currentSettings = {};
+let currentGoogleStatus = {};
+
+function applyReadOnlyViewerMode(authCtx = {}) {
+  const readOnly = Boolean(authCtx.via_gateway && authCtx.is_admin === false);
+  document.body.classList.toggle("is-readonly-viewer", readOnly);
+  setGalleryReadOnly(readOnly);
+  const mutatingIds = [
+    "btn-sync-now",
+    "btn-retry-failed",
+    "btn-gp-retry-failed",
+    "btn-del-toggle-select-all",
+    "btn-del-approve-all",
+    "btn-cb-override",
+    "btn-ic-push-now",
+    "btn-ic-retry-push",
+    "btn-ic-setup-apple-id",
+    "btn-start-ic-daemon",
+    "btn-stop-ic-daemon",
+    "btn-ic-resume-now",
+    "btn-ic-submit-pwd",
+    "btn-ic-submit-mfa",
+    "btn-discover-libs",
+    "btn-sync-albums-now",
+    "btn-sa-toggle-add",
+    "btn-sa-add",
+    "btn-sa-sync-all",
+    "btn-gp-disconnect",
+    "btn-start-picker",
+    "btn-open-gp-wizard",
+    "btn-save-folders",
+    "btn-clear-pin",
+    "btn-save-ic-cfg",
+    "btn-install-icloudpd",
+    "btn-rotate-token",
+    "ic-sw-adjusted",
+    "ic-sw-shared-lib",
+    "ic-sw-albums",
+    "ic-sw-auto-upload",
+    "ic-sw-mod-coexist",
+    "ic-sw-semi-delete",
+    "gp-auto-upload",
+  ];
+  for (const id of mutatingIds) {
+    const el = $(id);
+    if (!el) continue;
+    el.disabled = readOnly;
+    el.classList.toggle("readonly-lock", readOnly);
+    if (readOnly) {
+      el.setAttribute("title", "唯讀模式：此操作需要飛牛系統管理員權限");
+    }
+  }
+  const webuiLink = $("link-ic-webui");
+  if (webuiLink && readOnly) {
+    webuiLink.classList.add("hidden");
+  }
+}
 
 function switchTab(tabName) {
   document.querySelectorAll(".tab").forEach((b) => {
@@ -76,6 +134,8 @@ export async function refreshOverview(forceHydrate = false) {
   try {
     const data = await api("api/overview");
     $("app-version").textContent = `v${data.version}`;
+    const topVer = $("topbar-ver-pill");
+    if (topVer) topVer.textContent = `v${data.version}`;
 
     const rt = data.runtime || {};
     const st = data.stats || {};
@@ -84,6 +144,7 @@ export async function refreshOverview(forceHydrate = false) {
     const authCtx = data.auth_context || {};
     const cfg = data.settings || {};
     currentSettings = cfg;
+    currentGoogleStatus = gp;
 
     const icDel = st.icloud_delete_counts || {};
     const icQ = st.icloud_queue_counts || {};
@@ -92,6 +153,7 @@ export async function refreshOverview(forceHydrate = false) {
 
     lastKnownSyncEpoch = rt.last_sync_epoch || null;
     lastKnownPendingDel = pendingDel;
+    lastKnownICloudAuthState = String(((ic.live_auth || {}).state) || "");
     wasIndexingICloud = Boolean(rt.is_indexing_icloud);
 
     renderRuntimeHeaderAndTopology(
@@ -138,6 +200,7 @@ export async function refreshOverview(forceHydrate = false) {
 
     // Tab 4 Google Photos Account & Backup Progress Card
     renderGoogleTab(data);
+    applyReadOnlyViewerMode(authCtx);
 
     // Drawer logs & fields
     if (ic.recent_logs && ic.recent_logs.length) {
@@ -167,9 +230,10 @@ function renderICloudTab(data) {
   const icm = cfg.icloud_managed || {};
   const bidir = cfg.icloud_bidirectional || {};
   const isManaged = (cfg.icloud_pull_mode || "external_folder") === "managed_cli";
+  const hasAppleId = Boolean((icm.apple_id || "").trim());
 
   $("ic-hero-apple-id").textContent = isManaged
-    ? icm.apple_id || "尚未設定 Apple ID（請開右側設定抽屜填寫）"
+    ? icm.apple_id || "尚未填寫 Apple ID"
     : "外部 icloudpd 目錄協同模式";
   $("ic-hero-watch-dir").textContent = cfg.icloud_watch_dir || "未設定目錄";
   $("ic-hero-indexed").textContent = `${Number(st.icloud_indexed_count || 0).toLocaleString()} 張雲端索引`;
@@ -195,7 +259,11 @@ function renderICloudTab(data) {
   ckBadge.textContent = data.cloudkit_ready ? "2FA 雙向 Session 有效" : "未偵測到 2FA Cookie";
   ckBadge.className = data.cloudkit_ready ? "badge ok" : "badge";
 
-  $("btn-start-ic-daemon").classList.toggle("hidden", !isManaged || Boolean(ic.daemon_running));
+  $("btn-ic-setup-apple-id").classList.toggle("hidden", isManaged && hasAppleId);
+  $("btn-start-ic-daemon").classList.toggle(
+    "hidden",
+    !isManaged || !hasAppleId || Boolean(ic.daemon_running)
+  );
   $("btn-stop-ic-daemon").classList.toggle("hidden", !isManaged || !ic.daemon_running);
   $("link-ic-webui").classList.toggle("hidden", !isManaged);
   $("link-ic-webui").href = toRelativeUrl(ic.webui_proxy_path || "icloud-webui/");
@@ -393,12 +461,23 @@ async function pollLightweightStatus() {
     renderRuntimeHeaderAndTopology(rt, st.connections || {}, badges, st.auth_context || {});
 
     const isIndexing = Boolean(rt.is_indexing_icloud);
-    const active = Boolean(rt.is_syncing) || isIndexing || (rt.active_flow && rt.active_flow !== "idle");
+    const icAuthState = String(icConn.auth_state || "");
+    const icInteractiveOrBusy =
+      Boolean(icConn.daemon_running) &&
+      icAuthState !== "" &&
+      icAuthState !== "waiting";
+    const active =
+      Boolean(rt.is_syncing) ||
+      isIndexing ||
+      icInteractiveOrBusy ||
+      (rt.active_flow && rt.active_flow !== "idle");
     nextDelay = active ? FAST_POLL_MS : IDLE_POLL_MS;
 
     const epochChanged = rt.last_sync_epoch && rt.last_sync_epoch !== lastKnownSyncEpoch;
     const delChanged =
       lastKnownPendingDel !== null && Number(badges.pending_deletes || 0) !== lastKnownPendingDel;
+    const authStateChanged = icAuthState !== lastKnownICloudAuthState;
+    lastKnownICloudAuthState = icAuthState;
     const indexingJustFinished = wasIndexingICloud && !isIndexing;
     const firstNewestBatchReady =
       isIndexing && !earlyIndexFilmstripReloaded && Number(icConn.indexed_count || 0) >= 200;
@@ -410,7 +489,13 @@ async function pollLightweightStatus() {
     }
     wasIndexingICloud = isIndexing;
 
-    if (epochChanged || delChanged || indexingJustFinished || firstNewestBatchReady) {
+    if (
+      epochChanged ||
+      delChanged ||
+      authStateChanged ||
+      indexingJustFinished ||
+      firstNewestBatchReady
+    ) {
       await refreshOverview(false);
       await refreshDiagnostics();
     } else {
@@ -475,10 +560,10 @@ async function saveInstantToggle(patchObj, toastMsg) {
   try {
     await api("api/settings", { method: "POST", body: patchObj });
     showToast(toastMsg);
-    await refreshOverview(true);
+    await refreshOverview(!isAnyDrawerOpen());
   } catch (err) {
     showToast(err.message);
-    await refreshOverview(true);
+    await refreshOverview(!isAnyDrawerOpen());
   }
 }
 
@@ -490,11 +575,23 @@ function bindEvents() {
   $("btn-jump-del-tab").addEventListener("click", () => switchTab("phase2"));
   $("btn-open-settings-drawer").addEventListener("click", () => openSettingsDrawer("paths"));
   $("btn-ic-open-drawer").addEventListener("click", () => openSettingsDrawer("icloud"));
+  $("btn-ic-setup-apple-id").addEventListener("click", () => {
+    openSettingsDrawer("icloud");
+    const modeSel = $("cfg-icloud-mode");
+    if (modeSel && modeSel.value !== "managed_cli") {
+      modeSel.value = "managed_cli";
+      modeSel.dispatchEvent(new Event("change"));
+    }
+    setTimeout(() => {
+      const inp = $("ic-apple-id");
+      if (inp) inp.focus();
+    }, 80);
+  });
   $("btn-ic-open-logs").addEventListener("click", () => openSettingsDrawer("logs"));
   $("btn-gp-open-paths").addEventListener("click", () => openSettingsDrawer("paths"));
 
   $("btn-open-gp-wizard").addEventListener("click", () => {
-    const hasCreds = Boolean(((currentSettings.google_oauth || {}).client_id || "").trim());
+    const hasCreds = Boolean(currentGoogleStatus.configured_credentials);
     openGoogleWizardDrawer(hasCreds ? 2 : 1);
   });
 
@@ -586,6 +683,7 @@ function bindEvents() {
     try {
       await api("api/icloud/start-daemon", { method: "POST", body: {} });
       showToast("已啟動託管 icloudpd 守護進程！");
+      scheduleNextPoll(1000);
       setTimeout(() => refreshOverview(false), 1200);
     } catch (err) {
       showToast(err.message);
@@ -609,6 +707,7 @@ function bindEvents() {
       await api("api/icloud/submit-password", { method: "POST", body: { password: pwd } });
       $("ic-pwd-input").value = "";
       showToast("已提交密碼！請留意 iPhone 彈出嘅「允許」同 6 位數驗證碼...");
+      scheduleNextPoll(1000);
       setTimeout(() => refreshOverview(false), 1500);
     } catch (err) {
       showToast(err.message);
@@ -622,6 +721,7 @@ function bindEvents() {
       await api("api/icloud/submit-mfa", { method: "POST", body: { code } });
       $("ic-mfa-input").value = "";
       showToast("已提交 2FA 驗證碼！正在登入並開始拉取相片...");
+      scheduleNextPoll(1000);
       setTimeout(() => refreshOverview(false), 1800);
     } catch (err) {
       showToast(err.message);

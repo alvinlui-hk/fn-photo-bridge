@@ -785,8 +785,8 @@ class V040BentoThumbsAndIndexSuite(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"{base_http}/api/status", timeout=5) as resp:
                 st = json.loads(resp.read().decode("utf-8"))
-            self.assertEqual(st["version"], "0.5.0")
-            self.assertEqual(__version__, "0.5.0")
+            self.assertEqual(st["version"], "0.5.1")
+            self.assertEqual(__version__, "0.5.1")
             self.assertIn("active_flow", st["runtime"])
             self.assertIn("rate_mbps", st["runtime"])
             self.assertIn("phase_done", st["runtime"])
@@ -798,7 +798,7 @@ class V040BentoThumbsAndIndexSuite(unittest.TestCase):
 
             with urllib.request.urlopen(f"{base_http}/api/diagnostics", timeout=5) as resp:
                 diag = json.loads(resp.read().decode("utf-8"))
-            self.assertEqual(diag["version"], "0.5.0")
+            self.assertEqual(diag["version"], "0.5.1")
             self.assertEqual(diag["engine_backend"], "python")
             self.assertIn(diag["cpu_arch"]["fnos_platform"], ("x86", "arm", diag["cpu_arch"]["raw"].lower()))
             self.assertGreater(diag["memory"]["photobridge_rss_bytes"], 0)

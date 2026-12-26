@@ -1765,7 +1765,7 @@ class ICloudCloudKitClient:
                             {
                                 "fieldName": "direction",
                                 "comparator": "EQUALS",
-                                "fieldValue": {"type": "STRING", "value": "ASCENDING"},
+                                "fieldValue": {"type": "STRING", "value": "DESCENDING"},
                             },
                         ],
                     },

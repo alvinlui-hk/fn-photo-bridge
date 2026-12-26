@@ -12,11 +12,23 @@ PKG_TMP="${TRIM_PKGTMP:-${APP_DEST}/../_local_tmp}"
 mkdir -p "${PKG_ETC}" "${PKG_VAR}" "${PKG_TMP}" "${PKG_VAR}/icloud_cookies"
 
 PY_BIN="/var/apps/python312/target/bin/python3"
+if [ -x "${PKG_VAR}/venv/bin/python3" ]; then
+    PY_BIN="${PKG_VAR}/venv/bin/python3"
+fi
 if [ ! -x "${PY_BIN}" ]; then
     PY_BIN="$(command -v python3 || true)"
 fi
 
-if [ -n "${PY_BIN}" ] && [ -f "${APP_DEST}/server/main.py" ]; then
+if [ -z "${PY_BIN}" ] || [ ! -x "${PY_BIN}" ]; then
+    MSG="未搵到 Python 3.12 運行環境，無法執行升級前資料庫自動備份，請先確認已安裝飛牛官方 Python 3.12。"
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        echo "${MSG}" > "${TRIM_TEMP_LOGFILE}"
+    fi
+    echo "${MSG}" >&2
+    exit 1
+fi
+
+if [ -f "${APP_DEST}/server/main.py" ]; then
     "${PY_BIN}" "${APP_DEST}/server/main.py" \
         --init-only \
         --pre-upgrade-backup \

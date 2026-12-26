@@ -750,6 +750,23 @@ class ICloudPullManager:
             retry_in = max(0.0, self._next_autostart_at - time.time()) if not daemon_running else 0.0
 
         live_auth = self.query_webui_api_status() if daemon_running else None
+        dl_progress: Optional[Dict[str, Any]] = None
+        if daemon_running and isinstance(live_auth, dict):
+            st_name = str(live_auth.get("state") or "")
+            prog = live_auth.get("progress") or {}
+            p_cnt = int(prog.get("photos_counter") or 0)
+            p_tot = int(prog.get("photos_count") or 0)
+            p_pct = int(prog.get("photos_percent") or 0)
+            if st_name == "syncing" or (
+                p_tot > 0 and st_name not in ("waiting", "need_password", "need_mfa")
+            ):
+                dl_progress = {
+                    "phase": "downloading",
+                    "downloaded": p_cnt,
+                    "total": p_tot,
+                    "percent": max(5, min(100, p_pct or (int(round((p_cnt / p_tot) * 100)) if p_tot else 25))),
+                    "downloaded_total": int(live_auth.get("downloaded_total") or 0),
+                }
 
         return {
             "pull_mode": cfg.get("icloud_pull_mode", "external_folder"),
@@ -765,6 +782,7 @@ class ICloudPullManager:
             "daemon_autostart_retry_in_sec": int(retry_in),
             "webui_proxy_path": "/icloud-webui/",
             "live_auth": live_auth,
+            "download_progress": dl_progress,
             "recent_limit": int(icm.get("recent_limit", 0) or 0),
             "download_adjusted": bool(icm.get("download_adjusted", False)),
             "sync_shared_library": bool(icm.get("sync_shared_library", False)),
@@ -789,6 +807,8 @@ class ICloudPullManager:
         mirror = (
             cfg.get("icloud_managed", {}).get("pypi_mirror") or "https://pypi.org/simple"
         ).strip()
+        if not mirror.startswith(("https://", "http://")) or any(ch.isspace() for ch in mirror):
+            mirror = "https://pypi.org/simple"
         py = self.base_python()
         env = self._runtime_env()
         try:

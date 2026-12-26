@@ -6,6 +6,7 @@ import {
   esc,
   extractFolderLabel,
   fmtBytes,
+  fmtEpochNs,
   fmtShortTime,
   onClick,
   openLightbox,
@@ -24,6 +25,8 @@ let deleteCounts = {};
 let queueInFlight = false;
 let queueRefreshPending = false;
 let loadingMore = false;
+let querySeq = 0;
+let isViewerReadOnly = false;
 let scrollObserver = null;
 const selectedIds = new Set();
 const busyIds = new Set();
@@ -56,6 +59,23 @@ function statusPillHtml(item) {
   return `<span class="badge warn">待審批刪 iCloud</span>`;
 }
 
+export function setGalleryReadOnly(readOnly) {
+  const next = Boolean(readOnly);
+  if (isViewerReadOnly === next) return;
+  isViewerReadOnly = next;
+  if (next) {
+    selectedIds.clear();
+  }
+  renderDeletionViews();
+}
+
+function formatDeletionTime(d) {
+  if (d.captured_at) return fmtShortTime(d.captured_at);
+  const fromMtime = fmtEpochNs(d.mtime_ns);
+  if (fromMtime) return fromMtime;
+  return fmtShortTime(d.resolved_at || d.detected_at);
+}
+
 export function initDeletionGallery({ onMutated, onOpenAdvancedDrawer }) {
   if (typeof onMutated === "function") {
     onOverviewDirty = onMutated;
@@ -80,12 +100,13 @@ export function initDeletionGallery({ onMutated, onOpenAdvancedDrawer }) {
       const next = btn.getAttribute("data-filter") || "actionable";
       if (statusFilter === next) return;
       statusFilter = next;
+      querySeq += 1;
       document.querySelectorAll(".del-filter-pill").forEach((b) => {
         b.classList.toggle("active", b.getAttribute("data-filter") === statusFilter);
       });
       selectedIds.clear();
       updateBatchBar();
-      refreshQueue();
+      refreshQueue({ resetPage: true });
     });
   });
 
@@ -304,9 +325,14 @@ export async function refreshQueue(opts = {}) {
     return;
   }
   queueInFlight = true;
+  const reqSeq = ++querySeq;
   try {
-    const qs = `del_offset=0&del_limit=${PAGE_SIZE}&del_status=${encodeURIComponent(statusFilter)}`;
+    const fetchLimit = opts.resetPage
+      ? PAGE_SIZE
+      : Math.min(200, Math.max(PAGE_SIZE, loadedDeleteItems.length));
+    const qs = `del_offset=0&del_limit=${fetchLimit}&del_status=${encodeURIComponent(statusFilter)}`;
     const data = await api(`api/icloud-queue?${qs}`);
+    if (reqSeq !== querySeq) return;
 
     const bidir = data.bidirectional_config || {};
     const modeLabel =
@@ -320,17 +346,24 @@ export async function refreshQueue(opts = {}) {
     deleteHasMore = Boolean(data.delete_has_more);
     loadedDeleteItems = data.delete_items || [];
 
-    // Auto-switch to "all" if "actionable" is empty on initial view but history exists
     const actCount = Number(deleteCounts.pending_approval || 0) + Number(deleteCounts.failed || 0);
     const allCount = Object.values(deleteCounts).reduce((acc, v) => acc + Number(v || 0), 0);
     $("filter-cnt-actionable").textContent = String(actCount);
     $("filter-cnt-all").textContent = String(allCount);
     $("filter-cnt-history").textContent = String(Math.max(0, allCount - actCount));
 
-    // Prune selected IDs that are no longer actionable
-    const validActionable = new Set(loadedDeleteItems.filter(isActionable).map((d) => Number(d.del_id)));
-    for (const id of Array.from(selectedIds)) {
-      if (!validActionable.has(id)) selectedIds.delete(id);
+    // Prune selected IDs that are visible in loadedDeleteItems and no longer actionable,
+    // or when total actionable count drops to 0 (preserving selections across loaded pages).
+    if (actCount === 0 || isViewerReadOnly) {
+      selectedIds.clear();
+    } else {
+      const byId = new Map(loadedDeleteItems.map((d) => [Number(d.del_id), d]));
+      for (const id of Array.from(selectedIds)) {
+        const row = byId.get(id);
+        if (row && !isActionable(row)) {
+          selectedIds.delete(id);
+        }
+      }
     }
 
     renderCircuitBreakerCard(data.circuit_breaker || null);
@@ -351,10 +384,13 @@ export async function refreshQueue(opts = {}) {
 async function loadMoreDeletions() {
   if (!deleteHasMore || loadingMore || queueInFlight) return;
   loadingMore = true;
+  const reqSeq = querySeq;
+  const reqFilter = statusFilter;
   try {
     const offset = loadedDeleteItems.length;
-    const qs = `del_offset=${offset}&del_limit=${PAGE_SIZE}&del_status=${encodeURIComponent(statusFilter)}`;
+    const qs = `del_offset=${offset}&del_limit=${PAGE_SIZE}&del_status=${encodeURIComponent(reqFilter)}`;
     const data = await api(`api/icloud-queue?${qs}`);
+    if (reqSeq !== querySeq || reqFilter !== statusFilter) return;
     const nextBatch = data.delete_items || [];
     const seen = new Set(loadedDeleteItems.map((d) => Number(d.del_id)));
     for (const item of nextBatch) {
@@ -434,9 +470,9 @@ function buildLightboxSlides() {
   return loadedDeleteItems.map((d) => {
     const delId = Number(d.del_id);
     const ckTag = d.cpl_master_id ? "&ck=1" : "";
-    const actionable = isActionable(d);
+    const actionable = isActionable(d) && !isViewerReadOnly;
     const folder = extractFolderLabel(d.rel_path);
-    const ts = fmtShortTime(d.captured_at || d.detected_at);
+    const ts = formatDeletionTime(d);
     return {
       smUrl: `api/media/thumb?del_id=${delId}&size=sm${ckTag}`,
       lgUrl: `api/media/thumb?del_id=${delId}&size=lg${ckTag}`,
@@ -451,7 +487,7 @@ function buildLightboxSlides() {
 }
 
 async function restoreSingleItem(delId) {
-  if (busyIds.has(delId)) return;
+  if (busyIds.has(delId)) return false;
   busyIds.add(delId);
   setItemBusyDOM(delId, true);
   try {
@@ -462,8 +498,10 @@ async function restoreSingleItem(delId) {
     });
     selectedIds.delete(delId);
     showToast(`已成功救回飛牛：${res.filename || `#${delId}`}`);
+    return true;
   } catch (err) {
     showToast(err.message);
+    return false;
   } finally {
     busyIds.delete(delId);
     await refreshQueue({ silent: true });
@@ -472,9 +510,9 @@ async function restoreSingleItem(delId) {
 }
 
 async function approveSingleItem(delId) {
-  if (busyIds.has(delId)) return;
+  if (busyIds.has(delId)) return false;
   if (!window.confirm("確定將呢張相移入 iCloud「最近刪除」？（30 日內仍可喺 iPhone 救回）")) {
-    return;
+    return false;
   }
   busyIds.add(delId);
   setItemBusyDOM(delId, true);
@@ -490,8 +528,10 @@ async function approveSingleItem(delId) {
         ? `刪除失敗：${(res.errors || [])[0] || ""}`
         : "已移入 iCloud「最近刪除」（30 日內仍可喺 iPhone 救回）！"
     );
+    return !res.failed;
   } catch (err) {
     showToast(err.message);
+    return false;
   } finally {
     busyIds.delete(delId);
     await refreshQueue({ silent: true });
@@ -500,7 +540,14 @@ async function approveSingleItem(delId) {
 }
 
 async function dismissSingleItem(delId) {
-  if (busyIds.has(delId)) return;
+  if (busyIds.has(delId)) return false;
+  if (
+    !window.confirm(
+      "確定忽略呢筆刪除記錄？（會保留 iCloud 雲端相片唔刪，同時清理本地暫存備份、唔還原回飛牛）"
+    )
+  ) {
+    return false;
+  }
   busyIds.add(delId);
   setItemBusyDOM(delId, true);
   try {
@@ -510,8 +557,10 @@ async function dismissSingleItem(delId) {
     });
     selectedIds.delete(delId);
     showToast("已忽略此筆刪除（保留 iCloud 雲端原檔）。");
+    return true;
   } catch (err) {
     showToast(err.message);
+    return false;
   } finally {
     busyIds.delete(delId);
     await refreshQueue({ silent: true });
@@ -554,11 +603,11 @@ function renderDeletionViews() {
     .map((d, idx) => {
       const delId = Number(d.del_id);
       const ckTag = d.cpl_master_id ? "&ck=1" : "";
-      const actionable = isActionable(d);
+      const actionable = isActionable(d) && !isViewerReadOnly;
       const checked = selectedIds.has(delId);
       const dis = busyIds.has(delId) ? "disabled" : "";
       const folder = extractFolderLabel(d.rel_path);
-      const timeStr = fmtShortTime(d.captured_at || d.resolved_at || d.detected_at);
+      const timeStr = formatDeletionTime(d);
 
       return `<article class="del-photo-card ${checked ? "is-selected" : ""}" data-del-id="${delId}">
         <div class="del-card-media">
@@ -603,11 +652,11 @@ function renderDeletionViews() {
     .map((d, idx) => {
       const delId = Number(d.del_id);
       const ckTag = d.cpl_master_id ? "&ck=1" : "";
-      const actionable = isActionable(d);
+      const actionable = isActionable(d) && !isViewerReadOnly;
       const checked = selectedIds.has(delId);
       const dis = busyIds.has(delId) ? "disabled" : "";
       const folder = extractFolderLabel(d.rel_path);
-      const timeStr = fmtShortTime(d.captured_at || d.resolved_at || d.detected_at);
+      const timeStr = formatDeletionTime(d);
 
       return `<tr class="${checked ? "row-selected" : ""}" data-del-id="${delId}">
         <td>${
