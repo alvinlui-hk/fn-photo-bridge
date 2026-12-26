@@ -1,7 +1,7 @@
 # 相片三方同步中樞 · PhotoBridge for fnOS (`fn-photo-bridge`)
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-0.4.1-0071E3.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.5.0-0071E3.svg)](./CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/fnOS-%E2%89%A5%201.2.0%20(x86%20%2F%20ARM)-4F46E5.svg)](./fn-photo-bridge/manifest)
 
 > **飛牛相冊 (fnOS Photos) × Apple iCloud Photos × Google Photos** 原生雙向對帳與視覺化同步插件（免開 Mac・直連 CloudKit・多重防誤刪保護）。
@@ -22,10 +22,11 @@
 └────────────────────┘                                        └──────────────────────┘                                └────────────────────┘
 ```
 
-### 1. 次世代預設淺色 Bento 視覺介面（`v0.4.0` 全新登場）
-- **Nordic Daylight 毛玻璃設計**：珍珠霧白底色 (`#F5F7FA`)、左側毛玻璃導航（窄視窗自動切換為底部懸浮 Dock，完美適配飛牛桌面細視窗與手機）、右上角 ☀️/🌙 深淺色切換。
+### 1. 次世代預設淺色 Bento 視覺介面 & 飛牛統一網關整合（`v0.5.0` UI 全面完工）
+- **飛牛桌面統一網關 (`app.sock`) 原生免 PIN 直開**：由飛牛桌面圖示以 `iframe` 原生視窗開啟，直接複用飛牛系統登入保護與 `X-Trim-Isadmin` 管理員權限校驗（支援飛牛 HTTPS 遠端訪問），同時保留 `:18680` 獨立端口作局域網後備。
+- **無長表單化 (Formless Bento UI) + 右側滑出設定抽屜**：iCloud 即按即存滑動開關大卡、共享相簿卡片牆、Google OAuth「3 步設定精靈」抽屜，以及收納目錄／安全／高級參數／日誌嘅右側滑出抽屜。
 - **三方雲端動態流光拓撲圖 & 雙色圓環統計卡**：實時顯示三方連線健康度、同步階段與流動管道動畫（智能輕量輪詢：同步中 3 秒、待機 15 秒）。
-- **四級跨瀏覽器縮圖引擎 + 高清 Lightbox**：透過批次 CloudKit `records/lookup` 提取 Apple 官方 JPEG 縮圖，**Windows / Android / Mac 瀏覽器均可直接預覽 `.HEIC` / `.MOV` 甚至本地已刪除待審批相片嘅縮圖**，配 500 MB 自動 LRU 磁碟快取。
+- **待刪審批相片畫廊 + 四級跨瀏覽器縮圖引擎**：網格／列表雙視圖、高清 Lightbox（支援鍵盤方向鍵及手機左右掃翻頁）、底部毛玻璃多選批次救回／刪除操作欄與防誤刪熔斷受影響相片縮圖預覽；**Windows / Android / Mac 均可直接預覽 `.HEIC` / `.MOV` 與本地已刪待審相片縮圖**。
 - **實時資源與硬體架構診斷卡**：即時監測 CPU 架構（`x86` / `arm`）、系統版本及 PhotoBridge / `icloudpd` 實測 RAM 佔用。
 
 ### 2. 純飛牛 ⇄ iCloud Photos 雙向同步（免開 Mac・零額外驗證碼）
@@ -54,7 +55,7 @@
 1. 在飛牛 fnOS 桌面打開 **「應用中心」**，確認已安裝官方 **`Python 3.12`** 運行環境。
 2. 前往本專案 [**GitHub Releases**](../../releases/latest) 下載最新嘅 **`fn-photo-bridge.fpk`**。
 3. 在飛牛「應用中心」右上角點擊 **「手動安裝」**，上傳 `fn-photo-bridge.fpk`（舊版用戶直接覆蓋安裝即可，升級前會自動備份 `photobridge.db` 與 `settings.json`，所有設定及登入狀態 100% 保留）。
-4. 打開 `http://<你的飛牛IP>:18680` 即可使用。
+4. 直接喺飛牛桌面點擊 **「相片三方同步中樞」** 圖示即可免 PIN 安全打開（或於局域網瀏覽器打開後備端口 `http://<你的飛牛IP>:18680`）。
 
 👉 **詳細圖文步驟教學（含飛牛相冊目錄授權設定）**：請參閱 [PHOTO_BRIDGE_README.md](./PHOTO_BRIDGE_README.md)。
 
@@ -67,8 +68,8 @@
 | 版本 | 狀態 | 核心里程碑 |
 |---|---|---|
 | **`v0.4.1`** | ✅ **已發佈** | 預設淺色 Bento 毛玻璃 UI、三方動態拓撲（含實時速率）、四級縮圖快取服務（防分塊 HEIC 污染）、倒序優先輕量 iCloud 資產索引表、實時資源診斷與升級自動備份 |
-| **`v0.5.0`** | 🔜 下一版 | 待刪審批相片畫廊（多選批次操作欄）、右側滑出設定抽屜、飛牛統一網關 Unix Socket 整合、黑盒 HTTP API 契約測試凍結 |
-| **`v0.6.0`** | 📋 規劃中 | Rust 核心引擎 (`axum` + `rusqlite`) + `inotify` 安全聚合即時監聽 + Google Photos / 共享相簿 Rust 化（雙出 `x86` / `arm` 包，保留一鍵切換 Python 後備） |
+| **`v0.5.0`** | ✅ **已發佈** | 待刪審批相片畫廊（多選批次操作欄 + 熔斷縮圖預覽）、右側滑出設定抽屜與 Google 3 步精靈、飛牛統一網關 Unix Socket 整合、黑盒 HTTP API 與 DB 規格凍結 ([`docs/API_AND_DB_SPEC_V05.md`](./docs/API_AND_DB_SPEC_V05.md)) |
+| **`v0.6.0`** | 🔜 下一版 | Rust 核心引擎 (`axum` + `rusqlite`) + `inotify` 安全聚合即時監聽 + Google Photos / 共享相簿 Rust 化（雙出 `x86` / `arm` 包，保留一鍵切換 Python 後備） |
 | **`v0.7.0`** | 📋 規劃中 | CloudKit 雙向引擎全 Rust 化，移除全部自研 Python 代碼 |
 | **`v1.0.0`** | 📋 規劃中 | 原生 Rust Apple SRP-6a 登入 + 原生拉相器（經影子對照模式 ≥ 99.5% 吻合驗證），徹底免除 Python 依賴 |
 
@@ -79,7 +80,7 @@
 **PhotoBridge (`fn-photo-bridge`)** is an open-source native plugin (`.fpk`) for **fnOS NAS** that acts as a smart, loop-free 3-way synchronization ledger across **fnOS Photos**, **Apple iCloud Photos**, and **Google Photos**.
 
 ### Key Capabilities
-- **Nordic Daylight Bento Web Console (`v0.4.0`)**: Zero-CDN ES Module frontend with animated tri-cloud topology, SVG coverage rings, Lightbox filmstrip, and live RAM/CPU diagnostics.
+- **Formless Nordic Daylight Bento Console & fnOS Unified Gateway (`v0.5.0`)**: Native fnOS desktop `iframe` integration over Unix Domain Socket (`app.sock` with `X-Trim-Isadmin` enforcement, plus `:18680` fallback), Pending Deletion Photo Gallery with floating batch action bar & touch-swipe Lightbox, slide-over settings drawers, and live RAM/CPU diagnostics.
 - **4-Tier Cross-Browser Thumbnail Engine**: Renders `.HEIC`, `.MOV`, and even locally-deleted photos waiting for approval across Windows/Android/macOS browsers via batched CloudKit `records/lookup` thumbnails + zero-dependency EXIF extraction + 500 MB LRU disk cache.
 - **Standalone 24/7 Bidirectional iCloud Sync (No Mac Required)**:
   - Reuses `icloudpd`'s 2FA session cookie for zero-prompt CloudKit access;
@@ -91,7 +92,7 @@
 ### Quick Start
 1. Install **Python 3.12** from the fnOS App Center.
 2. Download `fn-photo-bridge.fpk` from [**Releases**](../../releases/latest) and upload it via **App Center → Manual Install**.
-3. Open `http://<NAS-IP>:18680` to configure folders, iCloud 2FA login, and optional Google Photos OAuth.
+3. Launch **PhotoBridge** directly from the fnOS Desktop (via Unified Gateway) or open `http://<NAS-IP>:18680` to configure folders, iCloud 2FA login, and optional Google Photos OAuth.
 
 ---
 

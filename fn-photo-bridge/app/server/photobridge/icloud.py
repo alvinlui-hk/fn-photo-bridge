@@ -831,10 +831,7 @@ class ICloudPullManager:
             with self._lock:
                 self._install_running = False
 
-    def discover_libraries(self) -> Dict[str, Any]:
-        bin_path = self.icloudpd_bin()
-        if not bin_path:
-            raise RuntimeError("尚未安裝內置 icloudpd，請先撳「一鍵安裝／更新內置 icloudpd」。")
+    def discover_libraries(self, cloudkit_client: Optional[Any] = None) -> Dict[str, Any]:
         cfg = self.config_mgr.load()
         ic_cfg = cfg.get("icloud_managed", {})
         apple_id = (ic_cfg.get("apple_id") or "").strip()
@@ -842,6 +839,23 @@ class ICloudPullManager:
             raise RuntimeError("請先填寫 Apple ID 電郵並儲存。")
         if not self.has_cookies():
             raise RuntimeError("請先啟動託管 icloudpd 並完成一次密碼／2FA 登入，先可以自動偵測共享圖庫。")
+
+        if cloudkit_client is not None and cloudkit_client.is_ready():
+            try:
+                res = cloudkit_client.discover_photo_libraries()
+                libs = list(res.get("all_libraries") or ["PrimarySync"])
+                shared_libs = list(res.get("shared_libraries") or [])
+                self.config_mgr.save({"icloud_managed": {"shared_libraries": shared_libs}})
+                self._append_log(
+                    f"[libraries] CloudKit 極速偵測完成：全部={libs}，共享圖庫={shared_libs or '未發現共享圖庫'}"
+                )
+                return {"all_libraries": libs, "shared_libraries": shared_libs}
+            except Exception as exc:
+                self._append_log(f"[libraries] CloudKit 直連偵測回退至 CLI：{exc}")
+
+        bin_path = self.icloudpd_bin()
+        if not bin_path:
+            raise RuntimeError("尚未安裝內置 icloudpd，請先撳「一鍵安裝／更新內置 icloudpd」。")
 
         cmd = [
             str(bin_path),

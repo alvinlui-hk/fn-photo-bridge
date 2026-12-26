@@ -1345,30 +1345,124 @@ class LedgerDB:
             )
 
     def list_icloud_delete_queue(
-        self, status_filter: Optional[str] = None, limit: int = 100
+        self,
+        status_filter: Optional[str] = None,
+        limit: int = 100,
+        offset: int = 0,
     ) -> List[Dict[str, Any]]:
+        sf = (status_filter or "").strip()
+        sf_low = sf.lower()
+        lim = max(1, int(limit))
+        off = max(0, int(offset))
         with self.read_conn() as conn:
-            if status_filter:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM icloud_delete_queue
-                    WHERE status = ?
-                    ORDER BY del_id DESC
-                    LIMIT ?
-                    """,
-                    (status_filter, limit),
-                ).fetchall()
-            else:
+            if sf_low in ("", "all"):
                 rows = conn.execute(
                     """
                     SELECT * FROM icloud_delete_queue
                     ORDER BY CASE WHEN status IN ('pending_approval', 'failed') THEN 0 ELSE 1 END,
                              del_id DESC
-                    LIMIT ?
+                    LIMIT ? OFFSET ?
                     """,
-                    (limit,),
+                    (lim, off),
+                ).fetchall()
+            elif sf_low == "actionable":
+                rows = conn.execute(
+                    """
+                    SELECT * FROM icloud_delete_queue
+                    WHERE status IN ('pending_approval', 'failed')
+                    ORDER BY del_id DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (lim, off),
+                ).fetchall()
+            elif sf_low == "history":
+                rows = conn.execute(
+                    """
+                    SELECT * FROM icloud_delete_queue
+                    WHERE status IN ('deleted_icloud', 'restored_local', 'dismissed')
+                    ORDER BY COALESCE(resolved_at, detected_at) DESC,
+                             del_id DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (lim, off),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM icloud_delete_queue
+                    WHERE status = ?
+                    ORDER BY del_id DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (sf, lim, off),
                 ).fetchall()
             return [dict(r) for r in rows]
+
+    def count_icloud_delete_queue(self, status_filter: Optional[str] = None) -> Dict[str, Any]:
+        sf = (status_filter or "").strip()
+        sf_low = sf.lower()
+        by_status: Dict[str, int] = {
+            "pending_approval": 0,
+            "failed": 0,
+            "deleted_icloud": 0,
+            "restored_local": 0,
+            "dismissed": 0,
+        }
+        with self.read_conn() as conn:
+            rows = conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM icloud_delete_queue GROUP BY status"
+            ).fetchall()
+        for r in rows:
+            st_key = str(r["status"] or "")
+            by_status[st_key] = int(r["cnt"] or 0)
+
+        if sf_low in ("", "all"):
+            total_filtered = sum(by_status.values())
+        elif sf_low == "actionable":
+            total_filtered = by_status.get("pending_approval", 0) + by_status.get("failed", 0)
+        elif sf_low == "history":
+            total_filtered = (
+                by_status.get("deleted_icloud", 0)
+                + by_status.get("restored_local", 0)
+                + by_status.get("dismissed", 0)
+            )
+        else:
+            total_filtered = by_status.get(sf, 0)
+        return {"total_filtered": total_filtered, "by_status": by_status}
+
+    def list_actionable_icloud_deletions(
+        self,
+        del_ids: Optional[List[int]] = None,
+        all_actionable: bool = False,
+    ) -> List[Dict[str, Any]]:
+        with self.read_conn() as conn:
+            if all_actionable:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM icloud_delete_queue
+                    WHERE status IN ('pending_approval', 'failed')
+                    ORDER BY del_id ASC
+                    """
+                ).fetchall()
+                return [dict(r) for r in rows]
+            clean_ids = sorted({int(x) for x in (del_ids or [])})
+            if not clean_ids:
+                return []
+            out: List[Dict[str, Any]] = []
+            for i in range(0, len(clean_ids), 400):
+                chunk = clean_ids[i : i + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM icloud_delete_queue
+                    WHERE del_id IN ({placeholders})
+                      AND status IN ('pending_approval', 'failed')
+                    ORDER BY del_id ASC
+                    """,
+                    tuple(chunk),
+                ).fetchall()
+                out.extend(dict(r) for r in rows)
+            return out
 
     def get_icloud_delete_item(self, del_id: int) -> Optional[Dict[str, Any]]:
         with self.read_conn() as conn:
@@ -2134,4 +2228,3 @@ class LedgerDB:
                         ),
                     )
         return total_updated
-

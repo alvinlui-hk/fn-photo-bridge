@@ -141,9 +141,12 @@ class SharedAlbumDownloader:
     ) -> None:
         self.db = db
         # endpoint_override allows local HTTP mock server testing (e.g. "http://127.0.0.1:9999")
-        self.endpoint_override = endpoint_override
+        env_override = (os.environ.get("PB_SHARED_ALBUM_BASE_URL") or "").strip() or None
+        self.endpoint_override = endpoint_override or env_override
         self._ssl_ctx = ssl.create_default_context()
         self._sleep = time.sleep  # injectable for tests
+        if os.environ.get("PB_FAST_RETRY") == "1":
+            self._sleep = lambda _s: None
 
     def _post_json_raw(
         self, scheme: str, host: str, port: Optional[int], path: str, payload: Dict[str, Any]

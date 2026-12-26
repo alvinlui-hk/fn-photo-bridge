@@ -12,7 +12,12 @@ function setDonutProgress(circleId, pct) {
   el.setAttribute("stroke-dasharray", `${filled} ${CIRCUMFERENCE.toFixed(2)}`);
 }
 
-export function renderRuntimeHeaderAndTopology(rt = {}, connections = {}, badges = {}) {
+export function renderRuntimeHeaderAndTopology(
+  rt = {},
+  connections = {},
+  badges = {},
+  authCtx = {}
+) {
   const isSyncing = Boolean(rt.is_syncing);
   const activeFlow = rt.active_flow || "idle";
   const phaseLabel = rt.phase_label || (isSyncing ? rt.current_phase : "待機中");
@@ -32,6 +37,17 @@ export function renderRuntimeHeaderAndTopology(rt = {}, connections = {}, badges
   const rateSuffix = progParts.length ? ` · ${progParts.join(" · ")}` : "";
 
   // Topbar status pill & sync CTA button spinner
+  const gwPill = $("gateway-auth-pill");
+  if (gwPill) {
+    if (authCtx && authCtx.via_gateway) {
+      gwPill.classList.remove("hidden");
+      const who = authCtx.gateway_username || authCtx.gateway_uid || "飛牛登入";
+      gwPill.textContent = authCtx.is_admin ? `🛡️ 飛牛網關 · ${who}` : `👀 唯讀 · ${who}`;
+      gwPill.className = authCtx.is_admin ? "badge ok" : "badge warn";
+    } else {
+      gwPill.classList.add("hidden");
+    }
+  }
   const rtBadge = $("runtime-badge");
   const rtText = $("runtime-badge-text");
   if (rtBadge && rtText) {

@@ -1,4 +1,4 @@
-/* Shared UI Utilities, Stacked Toast Notifications, Theme Switcher & Lightbox */
+/* Shared UI Utilities, Stacked Toast Notifications, Theme Switcher & Touch/Keyboard Lightbox */
 
 export const $ = (id) => document.getElementById(id);
 
@@ -23,6 +23,27 @@ export function fmtDuration(sec) {
   const m = Math.floor(total / 60);
   const s = total % 60;
   return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+export function fmtShortTime(isoStr) {
+  if (!isoStr) return "—";
+  const s = String(isoStr).trim();
+  const d = new Date(s);
+  if (!Number.isNaN(d.getTime())) {
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mi = String(d.getMinutes()).padStart(2, "0");
+    return `${yyyy}-${mm}-${dd} ${hh}:${mi}`;
+  }
+  return s.replace("T", " ").slice(0, 16);
+}
+
+export function extractFolderLabel(relPath) {
+  const raw = String(relPath || "").replace(/\\/g, "/").trim();
+  if (!raw || !raw.includes("/")) return "根目錄";
+  return raw.slice(0, raw.lastIndexOf("/")) || "根目錄";
 }
 
 export function numInput(id, def, min, max) {
@@ -85,31 +106,64 @@ function applyTheme(theme) {
   }
 }
 
-/* --- High-Res Lightbox Modal Controller --- */
+/* --- High-Res Lightbox Modal Controller (Keyboard + Mobile Touch Swipe) --- */
 let lbItems = [];
 let lbIndex = 0;
+let touchStartX = null;
+let touchStartY = null;
+
+export function closeLightbox() {
+  const modal = $("lightbox-modal");
+  if (!modal) return;
+  modal.classList.add("hidden");
+  const img = $("lb-image");
+  if (img) img.src = "";
+}
 
 export function initLightbox() {
   const modal = $("lightbox-modal");
   if (!modal) return;
 
-  const close = () => {
-    modal.classList.add("hidden");
-    const img = $("lb-image");
-    if (img) img.src = "";
-  };
-
-  $("btn-lb-close").addEventListener("click", close);
-  $("lightbox-backdrop").addEventListener("click", close);
+  $("btn-lb-close").addEventListener("click", closeLightbox);
+  $("lightbox-backdrop").addEventListener("click", closeLightbox);
   $("btn-lb-prev").addEventListener("click", () => stepLightbox(-1));
   $("btn-lb-next").addEventListener("click", () => stepLightbox(1));
 
   document.addEventListener("keydown", (ev) => {
     if (modal.classList.contains("hidden")) return;
-    if (ev.key === "Escape") close();
+    if (ev.key === "Escape") closeLightbox();
     else if (ev.key === "ArrowLeft") stepLightbox(-1);
     else if (ev.key === "ArrowRight") stepLightbox(1);
   });
+
+  // Mobile / tablet horizontal swipe gesture for prev / next photo navigation
+  modal.addEventListener(
+    "touchstart",
+    (ev) => {
+      if (!ev.touches || ev.touches.length !== 1) {
+        touchStartX = null;
+        return;
+      }
+      touchStartX = ev.touches[0].clientX;
+      touchStartY = ev.touches[0].clientY;
+    },
+    { passive: true }
+  );
+
+  modal.addEventListener(
+    "touchend",
+    (ev) => {
+      if (touchStartX == null || !ev.changedTouches || !ev.changedTouches.length) return;
+      const dx = ev.changedTouches[0].clientX - touchStartX;
+      const dy = ev.changedTouches[0].clientY - (touchStartY || 0);
+      touchStartX = null;
+      touchStartY = null;
+      if (Math.abs(dx) >= 42 && Math.abs(dx) > Math.abs(dy) * 1.25) {
+        stepLightbox(dx < 0 ? 1 : -1);
+      }
+    },
+    { passive: true }
+  );
 }
 
 export function openLightbox(items, startIndex = 0) {
@@ -133,6 +187,38 @@ function renderLightboxSlide() {
   $("lb-filename").textContent = item.filename || "Media";
   $("lb-badges").innerHTML = item.badgesHtml || "";
   $("lb-meta").textContent = `${lbIndex + 1} / ${lbItems.length} · ${item.metaText || ""}`;
+
+  const actWrap = $("lb-actions");
+  if (actWrap) {
+    actWrap.innerHTML = "";
+    if (typeof item.onRestore === "function" || typeof item.onDelete === "function") {
+      actWrap.classList.remove("hidden");
+      if (typeof item.onRestore === "function") {
+        const bRes = document.createElement("button");
+        bRes.type = "button";
+        bRes.className = "btn small";
+        bRes.textContent = "↩️ 救回飛牛";
+        bRes.addEventListener("click", async () => {
+          closeLightbox();
+          await item.onRestore();
+        });
+        actWrap.appendChild(bRes);
+      }
+      if (typeof item.onDelete === "function") {
+        const bDel = document.createElement("button");
+        bDel.type = "button";
+        bDel.className = "btn danger small";
+        bDel.textContent = "🗑️ 刪 iCloud";
+        bDel.addEventListener("click", async () => {
+          closeLightbox();
+          await item.onDelete();
+        });
+        actWrap.appendChild(bDel);
+      }
+    } else {
+      actWrap.classList.add("hidden");
+    }
+  }
 
   const showNav = lbItems.length > 1;
   $("btn-lb-prev").classList.toggle("hidden", !showNav);

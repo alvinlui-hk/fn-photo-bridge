@@ -309,6 +309,14 @@ class ICloudCloudKitClient:
         self.sidecar_cookie_dir = config_mgr.var_dir / "cloudkit_cookie_cache"
         self.sidecar_cookie_dir.mkdir(parents=True, exist_ok=True)
 
+        env_setup = (os.environ.get("PB_APPLE_SETUP_BASE_URL") or "").strip() or None
+        if setup_endpoint_override is None and env_setup:
+            setup_endpoint_override = env_setup
+        if env_setup or os.environ.get("PB_APPLE_ALLOW_HTTP_UPLOAD") == "1":
+            allow_http_upload = True
+        if os.environ.get("PB_FAST_RETRY") == "1":
+            self.retry_backoff_sec = 0.01
+
         self._setup_endpoint_override = setup_endpoint_override
         self._allow_http_upload = allow_http_upload
 
@@ -948,6 +956,32 @@ class ICloudCloudKitClient:
             if isinstance(z, dict) and isinstance(z.get("zoneID"), dict) and not z.get("deleted"):
                 out.append(z["zoneID"])
         return out
+
+    def discover_photo_libraries(self) -> Dict[str, Any]:
+        """List PrimarySync and iOS 16+ SharedSync photo zones directly via CloudKit (zero subprocess)."""
+        self.ensure_authenticated()
+        priv_data = self._ck_post("private", "zones/list", {}, timeout=30.0, retries=1)
+        priv_zones = [
+            str(z["zoneID"]["zoneName"])
+            for z in ((priv_data or {}).get("zones") or [])
+            if isinstance(z, dict)
+            and isinstance(z.get("zoneID"), dict)
+            and z["zoneID"].get("zoneName")
+            and not z.get("deleted")
+        ]
+        shared_zones = [
+            str(zid.get("zoneName"))
+            for zid in self._list_zones("shared")
+            if zid.get("zoneName")
+        ]
+        all_libs: List[str] = []
+        for name in (priv_zones or ["PrimarySync"]) + shared_zones:
+            if (name == "PrimarySync" or name.startswith("SharedSync")) and name not in all_libs:
+                all_libs.append(name)
+        if not all_libs:
+            all_libs = ["PrimarySync"]
+        shared_libs = [lb for lb in all_libs if lb != "PrimarySync"]
+        return {"all_libraries": all_libs, "shared_libraries": shared_libs}
 
     def _parse_asset_master_entry(
         self,

@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import signal
 import sys
+import threading
 from pathlib import Path
 
 # Ensure server directory is on sys.path
@@ -20,13 +22,23 @@ from photobridge.diagnostics import create_state_backup
 from photobridge.engine import SyncEngine
 from photobridge.gphotos import GooglePhotosClient
 from photobridge.icloud import ICloudPullManager, kill_orphan_icloudpd_processes
-from photobridge.server import PhotoBridgeHTTPServer
+from photobridge.server import PhotoBridgeHTTPServer, create_unix_gateway_server
 
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="PhotoBridge fnOS Native Plugin Server")
     p.add_argument("--host", default="0.0.0.0", help="Bind host")
     p.add_argument("--port", type=int, default=18680, help="Bind port")
+    p.add_argument(
+        "--unix-socket",
+        default=os.environ.get("PB_UNIX_SOCKET", ""),
+        help="Optional Unix domain socket path for fnOS Unified Gateway (e.g. ${TRIM_APPDEST}/app.sock)",
+    )
+    p.add_argument(
+        "--gateway-prefix",
+        default=os.environ.get("PB_GATEWAY_PREFIX", "/app/fn-photo-bridge"),
+        help="fnOS Unified Gateway route prefix (default: /app/fn-photo-bridge)",
+    )
     p.add_argument("--etc", required=True, help="TRIM_PKGETC config directory")
     p.add_argument("--var", required=True, help="TRIM_PKGVAR persistent runtime directory")
     p.add_argument("--tmp", required=True, help="TRIM_PKGTMP temp directory")
@@ -93,25 +105,51 @@ def main() -> int:
         gphotos=gphotos,
         icloud=icloud,
         engine=engine,
+        gateway_prefix=args.gateway_prefix,
     )
+    unix_httpd = None
+    sock_raw = (args.unix_socket or "").strip()
+    if sock_raw:
+        try:
+            unix_httpd = create_unix_gateway_server(Path(sock_raw), shared_from=httpd)
+        except OSError as exc:
+            logging.warning(
+                "Failed to bind fnOS gateway Unix socket %s (%s); fallback TCP port %d remains active.",
+                sock_raw,
+                exc,
+                args.port,
+            )
 
     def _shutdown(signum: int, _frame: object) -> None:
         logging.info("Received signal %s, shutting down PhotoBridge...", signum)
         engine.stop_background_scheduler()
         # shutdown() must run in a separate thread to avoid deadlocking serve_forever()
-        import threading
-
+        if unix_httpd is not None:
+            threading.Thread(target=unix_httpd.shutdown, daemon=True).start()
         threading.Thread(target=httpd.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
 
     engine.start_background_scheduler()
+    if unix_httpd is not None:
+        threading.Thread(
+            target=unix_httpd.serve_forever,
+            name="photobridge-gateway-unix",
+            daemon=True,
+        ).start()
+        logging.info(
+            "PhotoBridge fnOS Unified Gateway listening on unix:%s (prefix=%s)",
+            sock_raw,
+            httpd.gateway_prefix,
+        )
     logging.info("PhotoBridge listening on http://%s:%d", args.host, args.port)
     try:
         httpd.serve_forever()
     finally:
         engine.stop_background_scheduler()
+        if unix_httpd is not None:
+            unix_httpd.server_close()
         httpd.server_close()
     return 0
 
