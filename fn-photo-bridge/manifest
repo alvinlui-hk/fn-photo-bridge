@@ -1,5 +1,5 @@
 appname                    = fn-photo-bridge
-version                    = 0.4.1
+version                    = 0.5.0
 display_name               = 相片三方同步中樞
 desc                       = 飛牛相冊 × iCloud Photos × Google Photos 全功能雙向同步中樞。支援純飛牛免 Mac 自動回推新相上 iCloud、飛牛改相新舊並存同步、飛牛刪相半自動審批移入 iCloud 最近刪除（配防誤刪熔斷與一鍵救回）、原檔+執相雙版本、共享相簿/共享圖庫及 Google Photos 雙向橋接。
 platform                   = all
@@ -15,4 +15,4 @@ service_port               = 18680
 checkport                  = true
 ctl_stop                   = true
 disable_authorization_path = false
-changelog                  = 0.4.1 實機審查優化版：1) 攔截舊版 ffmpeg 處理分塊 HEIC 相片並自動升級快取前綴，確保 HEIC 100% 採用完整縮圖；2) iCloud 雲端資產索引改為「最新相片優先 (DESCENDING)」+ 無 5,000 張上限游標批次極速回填，並壓低大相庫索引記憶體峰值；3) 首頁相片膠卷自動合併 Live Photo 伴隨短片免重複顯示，背景索引期間實時跳動張數並於完成後自動切換真縮圖；4) /api/status 補齊實時處理速率 (MB/s) 與進度，診斷卡改用 Linux PSS 精確對齊記憶體總和。
+changelog                  = 0.5.0 UI 完工與統一網關版：1) 全新「待刪審批相片畫廊」（縮圖網格／列表切換、高清 Lightbox 鍵盤與手機左右掃翻頁、底部毛玻璃多選批次救回／刪除／忽略操作欄、防誤刪熔斷受影響相片縮圖預覽、滾動分頁懶加載）；2) 全站無長表單化：iCloud 即按即存滑動開關大卡 + 共享相簿卡片牆、右側滑出設定抽屜（目錄／安全／高級參數／日誌）及 Google OAuth 3 步設定精靈抽屜；3) 整合飛牛統一網關 Unix Socket（飛牛桌面 iframe 免 PIN 直開，管理操作強制校驗 X-Trim-Isadmin: true，保留 18680 端口後備）；4) CloudKit 直連秒速偵測共享圖庫，並完成黑盒 HTTP API 契約測試與資料庫規格凍結。

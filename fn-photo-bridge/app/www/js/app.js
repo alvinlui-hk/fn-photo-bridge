@@ -1,4 +1,4 @@
-/* PhotoBridge v0.4.0 Main Frontend Coordinator (Native ES Modules, Zero Build Step) */
+/* PhotoBridge v0.5.0 Main Frontend Coordinator (Native ES Modules, Zero Build Step, Formless Bento UI) */
 
 import { api, setAdminPin, toRelativeUrl } from "./api.js";
 import {
@@ -7,14 +7,19 @@ import {
   renderRuntimeHeaderAndTopology,
 } from "./dashboard.js";
 import {
+  hydrateDrawers,
+  initDrawers,
+  openGoogleWizardDrawer,
+  openSettingsDrawer,
+} from "./drawers.js";
+import { initDeletionGallery, refreshQueue } from "./gallery.js";
+import {
   $,
   esc,
-  fmtBytes,
+  fmtShortTime,
   initLightbox,
   initTheme,
-  numInput,
   onClick,
-  openLightbox,
   showToast,
 } from "./utils.js";
 
@@ -24,23 +29,21 @@ const PICKER_MAX_POLL_MS = 30 * 60 * 1000;
 
 const PAGE_TITLES = {
   dashboard: ["總覽與三方動態", "飛牛相冊 × iCloud Photos × Google Photos 視覺化增量對帳中樞"],
-  phase2: ["iCloud 雙向同步 & 待刪審批", "半自動軟刪除保護（保留 30 日）・一鍵救回落飛牛・新舊並存上傳佇列"],
-  folders: ["iCloud 拉取與資料夾授權", "託管 icloudpd 守護進程・原檔+執相雙版本・個人相簿硬連結分類・共享相簿追蹤"],
-  google: ["Google Photos 備份 & Picker 匯入", "自動 appendonly 防洗版備份・官方 Picker 手揀舊相拉回飛牛並直推 iCloud"],
+  phase2: ["待刪審批畫廊 & 雙向佇列", "縮圖網格審批（保留 30 日）・懸浮批次救回／刪除・防誤刪熔斷縮圖預覽"],
+  folders: ["iCloud Photos 雙向中樞", "Apple ID 守護狀態・即按即存滑動開關・傳統共享相簿卡片牆"],
+  google: ["Google Photos 備份 & Picker", "自動 appendonly 防洗版備份・大尺寸官方 Picker 手揀舊相拉回飛牛並直推 iCloud"],
 };
 
-let formHydrated = false;
+let drawersHydrated = false;
 let overviewInFlight = false;
 let statusInFlight = false;
-let queueInFlight = false;
-let queueRefreshPending = false;
 let pollTimer = null;
 let activePickerTimer = null;
 let lastKnownSyncEpoch = null;
 let lastKnownPendingDel = null;
 let wasIndexingICloud = false;
 let earlyIndexFilmstripReloaded = false;
-const delBusy = new Set();
+let currentSettings = {};
 
 function switchTab(tabName) {
   document.querySelectorAll(".tab").forEach((b) => {
@@ -58,12 +61,6 @@ function switchTab(tabName) {
   if (tabName === "dashboard") refreshDiagnostics();
 }
 
-function originBadge(src) {
-  if (src === "icloud") return `<span class="badge info">iCloud 原檔</span>`;
-  if (src === "gphotos_picker") return `<span class="badge ok">Google Picker 匯入</span>`;
-  return `<span class="badge">飛牛本地</span>`;
-}
-
 async function refreshDiagnostics() {
   try {
     const diag = await api("api/diagnostics");
@@ -73,7 +70,7 @@ async function refreshDiagnostics() {
   }
 }
 
-async function refreshOverview(forceHydrate = false) {
+export async function refreshOverview(forceHydrate = false) {
   if (overviewInFlight) return;
   overviewInFlight = true;
   try {
@@ -84,6 +81,10 @@ async function refreshOverview(forceHydrate = false) {
     const st = data.stats || {};
     const ic = data.icloud || {};
     const gp = data.google || {};
+    const authCtx = data.auth_context || {};
+    const cfg = data.settings || {};
+    currentSettings = cfg;
+
     const icDel = st.icloud_delete_counts || {};
     const icQ = st.icloud_queue_counts || {};
     const gpCounts = st.gphotos_counts || {};
@@ -99,7 +100,7 @@ async function refreshOverview(forceHydrate = false) {
         icloud: {
           cloudkit_ready: Boolean(data.cloudkit_ready),
           daemon_running: Boolean(ic.daemon_running),
-          apple_id: ((data.settings || {}).icloud_managed || {}).apple_id || "",
+          apple_id: (cfg.icloud_managed || {}).apple_id || "",
           indexed_count: st.icloud_indexed_count || 0,
         },
         fnos: {
@@ -117,61 +118,35 @@ async function refreshOverview(forceHydrate = false) {
         pending_deletes: pendingDel,
         pending_icloud_pushes: Number(icQ.pending || 0) + Number(icQ.claimed || 0),
         failed_icloud_pushes: Number(icQ.failed || 0),
-      }
+      },
+      authCtx
     );
 
     renderDashboardOverview(data);
 
-    // Tab 2/3/4 Pills & Statuses
+    // Tab 2 CloudKit status pill
     const ckPill = $("ck-ready-pill");
     if (ckPill) {
       ckPill.textContent = data.cloudkit_ready
-        ? "iCloud CloudKit 雙向直連已就緒"
-        : "等待 iCloud 2FA 登入 Cookie（請先喺「iCloud 與資料夾」登入）";
+        ? "CloudKit 雙向直連已就緒"
+        : "等待 iCloud 2FA 登入 Cookie";
       ckPill.className = data.cloudkit_ready ? "badge ok" : "badge warn";
     }
 
-    const gpPill = $("gp-conn-pill");
-    if (gpPill) {
-      gpPill.textContent = gp.authorized ? "已連接 Google 帳號" : gp.configured ? "待完成授權" : "尚未設定憑證";
-      gpPill.className = gp.authorized ? "badge ok" : "badge warn";
-    }
+    // Tab 3 iCloud Hero Card + Instant Sliding Switches + Shared Album Card Wall
+    renderICloudTab(data);
 
-    const icPill = $("ic-daemon-pill");
-    if (ic.pull_mode === "managed_cli") {
-      if (ic.daemon_running) {
-        icPill.textContent = `託管運行中 (PID ${ic.daemon_pid})`;
-        icPill.className = "badge ok";
-      } else if (ic.install_in_progress) {
-        icPill.textContent = "正在安裝 icloudpd...";
-        icPill.className = "badge info";
-      } else {
-        icPill.textContent = ic.icloudpd_installed ? "已安裝・未啟動" : "尚未安裝 icloudpd";
-        icPill.className = "badge warn";
-      }
-    } else {
-      icPill.textContent = ic.watch_dir_exists ? "外部目錄監聽就緒" : "等待建立監聽目錄";
-      icPill.className = ic.watch_dir_exists ? "badge info" : "badge warn";
-    }
+    // Tab 4 Google Photos Account & Backup Progress Card
+    renderGoogleTab(data);
 
+    // Drawer logs & fields
     if (ic.recent_logs && ic.recent_logs.length) {
       $("ic-log-box").textContent = ic.recent_logs.join("\n");
     }
-    $("link-ic-webui").href = toRelativeUrl(ic.webui_proxy_path || "icloud-webui/");
 
-    const sLibs = ic.shared_libraries || [];
-    const sHint = $("ic-shared-libs-hint");
-    if (sHint) {
-      sHint.textContent = sLibs.length ? `已偵測 ${sLibs.length} 個共享圖庫` : "未偵測／登入後可按偵測";
-      sHint.className = sLibs.length ? "badge ok" : "badge";
-    }
-
-    renderICloudLiveAuth(ic);
-    renderSharedAlbumsTable(data.shared_albums || []);
-
-    if (!formHydrated || forceHydrate) {
-      hydrateForms(data.settings || {}, data.fnos_paths || {});
-      formHydrated = true;
+    if (!drawersHydrated || forceHydrate) {
+      hydrateDrawers(cfg, data.fnos_paths || {}, authCtx);
+      drawersHydrated = true;
     }
 
     const tabP2 = $("tab-phase2");
@@ -183,6 +158,224 @@ async function refreshOverview(forceHydrate = false) {
   } finally {
     overviewInFlight = false;
   }
+}
+
+function renderICloudTab(data) {
+  const cfg = data.settings || {};
+  const ic = data.icloud || {};
+  const st = data.stats || {};
+  const icm = cfg.icloud_managed || {};
+  const bidir = cfg.icloud_bidirectional || {};
+  const isManaged = (cfg.icloud_pull_mode || "external_folder") === "managed_cli";
+
+  $("ic-hero-apple-id").textContent = isManaged
+    ? icm.apple_id || "尚未設定 Apple ID（請開右側設定抽屜填寫）"
+    : "外部 icloudpd 目錄協同模式";
+  $("ic-hero-watch-dir").textContent = cfg.icloud_watch_dir || "未設定目錄";
+  $("ic-hero-indexed").textContent = `${Number(st.icloud_indexed_count || 0).toLocaleString()} 張雲端索引`;
+
+  const icPill = $("ic-daemon-pill");
+  if (isManaged) {
+    if (ic.daemon_running) {
+      icPill.textContent = `託管運行中 (PID ${ic.daemon_pid})`;
+      icPill.className = "badge ok";
+    } else if (ic.install_in_progress) {
+      icPill.textContent = "正在安裝 icloudpd...";
+      icPill.className = "badge info";
+    } else {
+      icPill.textContent = ic.icloudpd_installed ? "已安裝・未啟動" : "尚未安裝 icloudpd";
+      icPill.className = "badge warn";
+    }
+  } else {
+    icPill.textContent = ic.watch_dir_exists ? "外部目錄監聽就緒" : "等待建立監聽目錄";
+    icPill.className = ic.watch_dir_exists ? "badge info" : "badge warn";
+  }
+
+  const ckBadge = $("ic-ck-pill");
+  ckBadge.textContent = data.cloudkit_ready ? "2FA 雙向 Session 有效" : "未偵測到 2FA Cookie";
+  ckBadge.className = data.cloudkit_ready ? "badge ok" : "badge";
+
+  $("btn-start-ic-daemon").classList.toggle("hidden", !isManaged || Boolean(ic.daemon_running));
+  $("btn-stop-ic-daemon").classList.toggle("hidden", !isManaged || !ic.daemon_running);
+  $("link-ic-webui").classList.toggle("hidden", !isManaged);
+  $("link-ic-webui").href = toRelativeUrl(ic.webui_proxy_path || "icloud-webui/");
+
+  // Download progress bar & live auth prompt
+  renderICloudProgressAndAuth(ic, isManaged);
+
+  // Sync instant-save sliding switches (without triggering change events)
+  $("ic-sw-adjusted").checked = Boolean(icm.download_adjusted);
+  $("ic-sw-shared-lib").checked = Boolean(icm.sync_shared_library);
+  $("ic-sw-albums").checked = Boolean(icm.sync_personal_albums);
+  $("ic-sw-auto-upload").checked = bidir.auto_upload_to_icloud !== false;
+  $("ic-sw-mod-coexist").checked = bidir.upload_modified_coexist !== false;
+  $("ic-sw-semi-delete").checked = (bidir.delete_mode || "semi_auto") === "semi_auto";
+
+  const sLibs = ic.shared_libraries || [];
+  const sHint = $("ic-shared-libs-hint");
+  if (sHint) {
+    sHint.textContent = sLibs.length ? `已偵測 ${sLibs.length} 個共享圖庫` : "未偵測";
+    sHint.className = sLibs.length ? "badge ok" : "badge";
+  }
+
+  renderSharedAlbumsWall(data.shared_albums || []);
+}
+
+function renderICloudProgressAndAuth(ic, isManaged) {
+  const progWrap = $("ic-progress-wrap");
+  const progBar = $("ic-progress-bar");
+  const progLbl = $("ic-progress-label");
+  const authCard = $("ic-live-auth-card");
+
+  if (!isManaged || !ic.daemon_running) {
+    progWrap.classList.add("hidden");
+    authCard.classList.add("hidden");
+    $("btn-ic-resume-now").classList.add("hidden");
+    return;
+  }
+
+  const auth = ic.live_auth || {};
+  const state = auth.state || "";
+  const prog = auth.progress || {};
+  const dlProg = ic.download_progress || {};
+  const errSuffix = auth.error ? `（提示：${auth.error}）` : "";
+
+  const needInteractive =
+    state === "need_password" ||
+    state === "supplied_password" ||
+    state === "checking_password" ||
+    state === "need_mfa" ||
+    state === "supplied_mfa" ||
+    state === "checking_mfa";
+
+  authCard.classList.toggle("hidden", !needInteractive);
+  $("ic-auth-pwd-row").classList.toggle("hidden", state !== "need_password");
+  $("ic-auth-mfa-row").classList.toggle("hidden", state !== "need_mfa");
+  $("btn-ic-resume-now").classList.toggle("hidden", state !== "waiting");
+
+  if (needInteractive) {
+    const txtEl = $("ic-live-state-text");
+    if (state === "need_password") {
+      txtEl.textContent = `🔑 第 1 步：請直接喺下面輸入你嘅 Apple ID 密碼（唔使開新分頁）${errSuffix}`;
+    } else if (state === "supplied_password" || state === "checking_password") {
+      txtEl.textContent = "⏳ 正在向 Apple 驗證密碼，請留意你部 iPhone 即將彈出「允許登入」通知...";
+    } else if (state === "need_mfa") {
+      txtEl.textContent = `📱 第 2 步：請喺 iPhone 撳「允許」，然後填寫顯示嘅 6 位數驗證碼${errSuffix}`;
+    } else {
+      txtEl.textContent = "⏳ 正在驗證 2FA 並建立長效 Session...";
+    }
+    progWrap.classList.add("hidden");
+    return;
+  }
+
+  progWrap.classList.remove("hidden");
+  if (state === "syncing" || dlProg.phase === "downloading") {
+    const cnt = prog.photos_counter || dlProg.downloaded || 0;
+    const tot = prog.photos_count || dlProg.total || 0;
+    const pct = Math.max(6, Math.min(100, Number(prog.photos_percent || dlProg.percent || 25)));
+    progBar.style.width = `${pct}%`;
+    progLbl.textContent =
+      `📥 正在由 iCloud 下載原檔落飛牛：${cnt}${tot ? ` / ${tot}` : ""} (${pct}%)` +
+      (auth.downloaded_total ? ` · 本進程累計已下載 ${auth.downloaded_total} 檔` : "");
+  } else if (state === "waiting") {
+    const mins = Math.max(1, Math.round((prog.waiting_seconds || 0) / 60));
+    progBar.style.width = "100%";
+    progLbl.textContent = `✅ iCloud 守護就緒 · 本進程累計下載 ${auth.downloaded_total || 0} 檔 · 約 ${mins} 分鐘後自動巡檢新相`;
+  } else {
+    progBar.style.width = "35%";
+    progLbl.textContent = `ℹ️ 託管進程狀態：${state || "初始化中"}${errSuffix}`;
+  }
+}
+
+function renderSharedAlbumsWall(streams) {
+  const wall = $("sa-card-wall");
+  if (!wall) return;
+  if (!streams.length) {
+    wall.innerHTML = `<div class="empty-state">尚未訂閱任何傳統公開共享相簿 · 撳右上角「＋ 新增共享相簿」貼上連結即可每小時免密碼自動追新相</div>`;
+    return;
+  }
+
+  wall.innerHTML = streams
+    .map((s) => {
+      const title = s.custom_label || s.stream_name || "未命名共享相簿";
+      const statusHtml = s.last_error
+        ? `<span class="badge err" title="${esc(s.last_error)}">失敗：${esc(s.last_error.slice(0, 24))}</span>`
+        : `<span class="badge ok">每小時追蹤中</span>`;
+      return `<article class="sa-album-card">
+        <div class="sa-card-head">
+          <div class="sa-album-icon" aria-hidden="true">☁️</div>
+          ${statusHtml}
+        </div>
+        <h3 class="sa-album-title">${esc(title)}</h3>
+        <div class="sa-album-token"><code>#${esc(s.token)}</code></div>
+        <div class="sa-album-stats">
+          <div>
+            <span class="sa-stat-num num">${Number(s.downloaded_count || 0).toLocaleString()}</span>
+            <span class="muted" style="font-size:12px;">已下載原檔</span>
+          </div>
+          <div class="sa-sync-time muted num">${esc(s.last_synced_at ? fmtShortTime(s.last_synced_at) : "尚未檢查")}</div>
+        </div>
+        <div class="sa-card-foot">
+          <a class="btn ghost small" href="${esc(s.source_url || `https://www.icloud.com/sharedalbum/#${s.token}`)}" target="_blank" rel="noopener">開啟公開頁 ↗</a>
+          <button type="button" class="btn danger ghost small btn-sa-del" data-token="${esc(s.token)}">移除追蹤</button>
+        </div>
+      </article>`;
+    })
+    .join("");
+
+  wall.querySelectorAll(".btn-sa-del").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (btn.disabled) return;
+      const tok = btn.getAttribute("data-token");
+      if (!window.confirm("確定停止追蹤呢個共享相簿？（已下載落飛牛嘅相片原檔會完整保留）")) {
+        return;
+      }
+      btn.disabled = true;
+      try {
+        const res = await api("api/shared-albums/remove", {
+          method: "POST",
+          body: { token: tok },
+        });
+        renderSharedAlbumsWall(res.shared_albums || []);
+        showToast("已停止追蹤該共享相簿（本地已下載相片已保留）");
+      } catch (err) {
+        btn.disabled = false;
+        showToast(err.message);
+      }
+    });
+  });
+}
+
+function renderGoogleTab(data) {
+  const gp = data.google || {};
+  const cfg = data.settings || {};
+  const gpCfg = cfg.google_oauth || {};
+  const gpCounts = (data.stats || {}).gphotos_counts || {};
+
+  const gpPill = $("gp-conn-pill");
+  gpPill.textContent = gp.authorized
+    ? "已連接 Google Photos"
+    : gp.configured_credentials
+    ? "已填憑證・待完成授權"
+    : "尚未設定 OAuth";
+  gpPill.className = gp.authorized ? "badge ok" : "badge warn";
+
+  $("gp-hero-import-dir").textContent = cfg.google_import_dir || "未設定匯入目錄";
+  $("gp-auto-upload").checked = gpCfg.auto_upload_enabled !== false;
+  $("btn-gp-disconnect").classList.toggle("hidden", !gp.authorized);
+
+  const uploaded = Number(gpCounts.uploaded || 0) + Number(gpCounts.imported || 0);
+  const pending = Number(gpCounts.pending || 0);
+  const failed = Number(gpCounts.failed || 0);
+  const denom = uploaded + pending + failed;
+  const pct = denom > 0 ? Math.round((uploaded / denom) * 100) : gp.authorized ? 100 : 0;
+
+  $("gp-backup-bar").style.width = `${pct}%`;
+  $("gp-backup-pct").textContent = `${pct}%`;
+  $("gp-stat-uploaded").textContent = uploaded.toLocaleString();
+  $("gp-stat-pending").textContent = pending.toLocaleString();
+  $("gp-stat-failed").textContent = failed.toLocaleString();
+  $("btn-gp-retry-failed").classList.toggle("hidden", failed <= 0);
 }
 
 async function pollLightweightStatus() {
@@ -197,13 +390,12 @@ async function pollLightweightStatus() {
     const rt = st.runtime || {};
     const badges = st.badges || {};
     const icConn = (st.connections || {}).icloud || {};
-    renderRuntimeHeaderAndTopology(rt, st.connections || {}, badges);
+    renderRuntimeHeaderAndTopology(rt, st.connections || {}, badges, st.auth_context || {});
 
     const isIndexing = Boolean(rt.is_indexing_icloud);
     const active = Boolean(rt.is_syncing) || isIndexing || (rt.active_flow && rt.active_flow !== "idle");
     nextDelay = active ? FAST_POLL_MS : IDLE_POLL_MS;
 
-    // Trigger full overview reload when sync finishes, pending deletions change, or iCloud indexing completes/streams its first newest batch
     const epochChanged = rt.last_sync_epoch && rt.last_sync_epoch !== lastKnownSyncEpoch;
     const delChanged =
       lastKnownPendingDel !== null && Number(badges.pending_deletes || 0) !== lastKnownPendingDel;
@@ -240,417 +432,11 @@ function scheduleNextPoll(ms) {
   pollTimer = setTimeout(pollLightweightStatus, ms);
 }
 
-function hydrateForms(cfg, fnosPaths) {
-  const gp = cfg.google_oauth || {};
-  $("gp-client-id").value = gp.client_id || "";
-  $("gp-secret-hint").textContent = gp.client_secret_masked ? `(已儲存 ${gp.client_secret_masked})` : "";
-  $("gp-redirect-uri").value = gp.redirect_uri || "http://localhost:18680/oauth/google/callback";
-  $("gp-auto-upload").checked = gp.auto_upload_enabled !== false;
-
-  $("cfg-icloud-dir").value = cfg.icloud_watch_dir || "";
-  $("cfg-gphotos-dir").value = cfg.google_import_dir || "";
-  $("cfg-fnos-dirs").value = (cfg.fnos_photo_dirs || []).join("\n");
-  $("cfg-live-policy").value = cfg.live_photo_policy || "photo_only";
-  $("cfg-interval").value = cfg.sync_interval_min || 60;
-  $("cfg-auto-sync").checked = cfg.auto_sync_enabled !== false;
-  $("cfg-icloud-mode").value = cfg.icloud_pull_mode || "external_folder";
-  toggleManagedPanel();
-
-  const icm = cfg.icloud_managed || {};
-  $("ic-apple-id").value = icm.apple_id || "";
-  $("ic-recent-limit").value = icm.recent_limit != null ? icm.recent_limit : 0;
-  $("ic-pypi-mirror").value = icm.pypi_mirror || "https://pypi.org/simple";
-  $("ic-adp").checked = Boolean(icm.adp_web_access);
-  $("ic-download-adjusted").checked = Boolean(icm.download_adjusted);
-  $("ic-sync-shared-lib").checked = Boolean(icm.sync_shared_library);
-  $("ic-sync-albums").checked = Boolean(icm.sync_personal_albums);
-  $("ic-include-hidden").checked = Boolean(icm.include_hidden_album);
-
-  const allPaths = []
-    .concat(fnosPaths.accessible_paths || [])
-    .concat(fnosPaths.share_paths || []);
-  const chipsEl = $("fnos-path-chips");
-  if (!allPaths.length) {
-    chipsEl.innerHTML = `<span class="muted">目前未偵測到額外授權路徑（本地開發或尚未喺飛牛應用設置新增授權目錄）</span>`;
-  } else {
-    chipsEl.innerHTML = allPaths
-      .map((p) => `<button type="button" class="chip" data-path="${esc(p)}">${esc(p)}</button>`)
-      .join("");
-    chipsEl.querySelectorAll(".chip").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const p = btn.getAttribute("data-path");
-        const cur = $("cfg-fnos-dirs").value.trim();
-        const lines = cur ? cur.split("\n").map((x) => x.trim()) : [];
-        if (!lines.includes(p)) {
-          lines.push(p);
-          $("cfg-fnos-dirs").value = lines.join("\n");
-          showToast(`已加入飛牛相冊目錄：${p}`);
-        }
-      });
-    });
-  }
-
-  const p2 = cfg.icloud_push_agent || {};
-  $("p2-agent-enabled").checked = Boolean(p2.enabled);
-  $("p2-agent-token").value = p2.agent_token || "";
-  updateCurlPreview(p2.agent_token || "<TOKEN>");
-
-  const bidir = cfg.icloud_bidirectional || {};
-  $("bidir-auto-upload").checked = bidir.auto_upload_to_icloud !== false;
-  $("bidir-mod-coexist").checked = bidir.upload_modified_coexist !== false;
-  $("bidir-delete-mode").value = bidir.delete_mode || "semi_auto";
-  $("bidir-cb-limit").value = bidir.delete_circuit_breaker != null ? bidir.delete_circuit_breaker : 15;
-}
-
-function updateCurlPreview(token) {
-  const origin = window.location.origin;
-  $("p2-curl-example").textContent =
-    `# 1) 外部 Agent 拉取待補推至 iCloud 嘅相片／Live Photo 任務：\n` +
-    `curl -H "Authorization: Bearer ${token}" "${origin}/api/v1/agent/icloud/pending?limit=5"\n\n` +
-    `# 2) 下載原檔二進位內容（含 SHA-256 校驗 Header）：\n` +
-    `curl -OJ -H "Authorization: Bearer ${token}" "${origin}/api/v1/agent/icloud/file/<ASSET_ID>"\n\n` +
-    `# 3) 匯入 Apple Photos 成功後回報 ACK：\n` +
-    `curl -X POST -H "Authorization: Bearer ${token}" -H "Content-Type: application/json" \\\n` +
-    `  -d '{"queue_id": 1, "success": true, "icloud_local_identifier": "UUID/L0/001"}' \\\n` +
-    `  "${origin}/api/v1/agent/icloud/ack"`;
-}
-
-function renderCircuitBreakerAlert(cb) {
-  const box = $("cb-alert-box");
-  const txt = $("cb-alert-text");
-  if (!box || !txt) return;
-  if (!cb) {
-    box.classList.add("hidden");
-    return;
-  }
-  box.classList.remove("hidden");
-  const samples = (cb.sample_filenames || []).join("、");
-  if (cb.reason === "root_empty") {
-    txt.textContent = `🛑 硬碟防誤刪保護已啟動：目錄 ${cb.root_dir || ""} 入面全部 ${cb.missing_count} 個檔案同時消失（疑似未掛載），已自動鎖死唔排入待刪！`;
-  } else {
-    txt.textContent = `⚠️ 防誤刪熔斷已觸發：單次偵測到 ${cb.missing_count} 張相片被刪除（超過安全上限 ${cb.limit} 張；例如：${samples}）。如確認係你本人大量刪相，請撳右邊按鈕載入審批清單。`;
-  }
-}
-
-async function refreshQueue(opts = {}) {
-  if (queueInFlight) {
-    queueRefreshPending = true;
-    return;
-  }
-  queueInFlight = true;
-  try {
-    const data = await api("api/icloud-queue");
-    renderCircuitBreakerAlert(data.circuit_breaker || null);
-    renderDeleteQueueTable(data.delete_items || []);
-
-    const tbody = $("queue-tbody");
-    const items = data.items || [];
-    tbody.innerHTML = items.length
-      ? items
-          .map((q) => {
-            const typeHtml = q.is_modification
-              ? `<span class="badge warn">改相並存 (v${Number(q.revision_num || 2)})</span>`
-              : `<span class="badge info">新增上傳</span>`;
-            const stCls =
-              q.status === "completed" ? "ok" : q.status === "failed" ? "err" : "info";
-            return `<tr>
-              <td>#${Number(q.queue_id)}</td>
-              <td>${typeHtml}</td>
-              <td title="${esc(q.primary_rel_path || "")}"><strong>${esc(q.primary_filename)}</strong> (${fmtBytes(q.primary_size)})</td>
-              <td>${q.companion_filename ? esc(q.companion_filename) : `<span class="muted">—</span>`}</td>
-              <td>${originBadge(q.origin_source)}</td>
-              <td><span class="badge ${stCls}" title="${esc(q.last_error || "")}">${esc(q.status)}</span></td>
-              <td class="muted">${esc(q.updated_at || q.created_at)}</td>
-            </tr>`;
-          })
-          .join("")
-      : `<tr><td colspan="7" class="muted">目前冇待上傳或已回推嘅項目</td></tr>`;
-  } catch (err) {
-    if (!opts.silent) showToast(err.message);
-    else console.warn("Queue refresh error:", err.message);
-  } finally {
-    queueInFlight = false;
-    if (queueRefreshPending) {
-      queueRefreshPending = false;
-      refreshQueue({ silent: true });
-    }
-  }
-}
-
-function renderDeleteQueueTable(delItems) {
-  const tbody = $("del-queue-tbody");
-  if (!tbody) return;
-  const prevChecked = new Set(
-    Array.from(document.querySelectorAll(".del-row-chk:checked")).map((el) => String(el.value))
-  );
-  const masterChk = $("del-select-all");
-  if (masterChk) masterChk.checked = false;
-
-  if (!delItems.length) {
-    tbody.innerHTML = `<tr><td colspan="7" class="muted">目前冇待審批刪除嘅 iCloud 相片</td></tr>`;
-    return;
-  }
-
-  const lbSlides = delItems.map((d) => {
-    const delId = Number(d.del_id);
-    const ckTag = d.cpl_master_id ? "&ck=1" : "";
-    return {
-      smUrl: `api/media/thumb?del_id=${delId}&size=sm${ckTag}`,
-      lgUrl: `api/media/thumb?del_id=${delId}&size=lg${ckTag}`,
-      filename: d.filename,
-      badgesHtml: d.companion_filename ? `<span class="badge info">LIVE</span>` : "",
-      metaText: `待刪審批 #${delId} · ${fmtBytes(d.file_size)} · ${d.rel_path || ""}`,
-    };
-  });
-
-  tbody.innerHTML = delItems
-    .map((d, idx) => {
-      const delId = Number(d.del_id);
-      const ckTag = d.cpl_master_id ? "&ck=1" : "";
-      const actionable = d.status === "pending_approval" || d.status === "failed";
-      const isChecked = prevChecked.has(String(delId)) ? "checked" : "";
-      const dis = delBusy.has(delId) ? "disabled" : "";
-      let badgeHtml = `<span class="badge warn">待確認刪 iCloud</span>`;
-      if (d.status === "deleted_icloud") {
-        badgeHtml = `<span class="badge ok">已移入 iCloud 最近刪除 (30日)</span>`;
-      } else if (d.status === "restored_local") {
-        badgeHtml = `<span class="badge info">已救回飛牛原位</span>`;
-      } else if (d.status === "dismissed") {
-        badgeHtml = `<span class="badge">已忽略（保留 iCloud）</span>`;
-      } else if (d.status === "failed") {
-        badgeHtml = `<span class="badge err" title="${esc(d.last_error || "")}">刪除失敗：${esc((d.last_error || "").slice(0, 34))}</span>`;
-      }
-
-      const compTag = d.companion_filename
-        ? `<div class="muted" style="font-size:12px;">+ Live 短片：${esc(d.companion_filename)}</div>`
-        : "";
-      const actionsHtml = actionable
-        ? `<div class="btn-row">
-            <button type="button" class="btn danger small btn-del-one" data-id="${delId}" ${dis}>確認刪 iCloud</button>
-            <button type="button" class="btn small btn-restore-one" data-id="${delId}" ${dis}>誤刪救回</button>
-            <button type="button" class="btn ghost small btn-dismiss-one" data-id="${delId}" ${dis}>忽略</button>
-          </div>`
-        : `<span class="muted">—</span>`;
-
-      return `<tr>
-        <td>${actionable ? `<input type="checkbox" class="del-row-chk" value="${delId}" ${isChecked} ${dis} />` : ""}</td>
-        <td><img class="del-mini-thumb" data-idx="${idx}" src="api/media/thumb?del_id=${delId}&size=sm${ckTag}" alt="${esc(d.filename)}" loading="lazy" /></td>
-        <td title="${esc(d.abs_path || "")}">
-          <strong>${esc(d.filename)}</strong>
-          <div class="muted" style="font-size:12px;">${esc(d.rel_path || "")}</div>
-          ${compTag}
-        </td>
-        <td>${fmtBytes(d.file_size)}</td>
-        <td class="muted">${esc(d.resolved_at || d.detected_at)}</td>
-        <td>${badgeHtml}</td>
-        <td>${actionsHtml}</td>
-      </tr>`;
-    })
-    .join("");
-
-  tbody.querySelectorAll(".del-mini-thumb").forEach((img) => {
-    img.addEventListener("click", () => {
-      openLightbox(lbSlides, Number(img.getAttribute("data-idx") || 0));
-    });
-  });
-
-  async function withRowBusy(btn, fn) {
-    const id = Number(btn.getAttribute("data-id"));
-    if (!Number.isFinite(id) || delBusy.has(id)) return;
-    delBusy.add(id);
-    tbody.querySelectorAll(`[data-id="${id}"], .del-row-chk[value="${id}"]`).forEach((el) => {
-      el.disabled = true;
-    });
-    try {
-      await fn(id);
-    } finally {
-      delBusy.delete(id);
-      refreshQueue({ silent: true });
-      refreshOverview(false);
-    }
-  }
-
-  tbody.querySelectorAll(".btn-del-one").forEach((btn) => {
-    btn.addEventListener("click", () =>
-      withRowBusy(btn, async (id) => {
-        if (!window.confirm("確定將呢張相移入 iCloud「最近刪除」？（30 日內仍可喺 iPhone 救回）")) return;
-        try {
-          showToast(`正在將項目 #${id} 移入 iCloud「最近刪除」...`);
-          const res = await api("api/icloud/deletions/approve", {
-            method: "POST",
-            body: { del_ids: [id] },
-          });
-          showToast(
-            res.failed
-              ? `刪除失敗：${(res.errors || [])[0] || ""}`
-              : "已移入 iCloud「最近刪除」（30 日內仍可喺 iPhone 救回）！"
-          );
-        } catch (err) {
-          showToast(err.message);
-        }
-      })
-    );
-  });
-
-  tbody.querySelectorAll(".btn-restore-one").forEach((btn) => {
-    btn.addEventListener("click", () =>
-      withRowBusy(btn, async (id) => {
-        try {
-          showToast(`正在為你將原檔救回飛牛資料夾...`);
-          const res = await api("api/icloud/deletions/restore", {
-            method: "POST",
-            body: { del_id: id },
-          });
-          showToast(`已成功救回飛牛：${res.filename}`);
-        } catch (err) {
-          showToast(err.message);
-        }
-      })
-    );
-  });
-
-  tbody.querySelectorAll(".btn-dismiss-one").forEach((btn) => {
-    btn.addEventListener("click", () =>
-      withRowBusy(btn, async (id) => {
-        try {
-          await api("api/icloud/deletions/dismiss", {
-            method: "POST",
-            body: { del_id: id },
-          });
-          showToast("已忽略此筆刪除（保留 iCloud 雲端原檔）。");
-        } catch (err) {
-          showToast(err.message);
-        }
-      })
-    );
-  });
-}
-
-function renderICloudLiveAuth(ic) {
-  const card = $("ic-live-auth-card");
-  if (!card) return;
-  if (!ic.daemon_running || !ic.live_auth) {
-    card.classList.add("hidden");
-    return;
-  }
-  card.classList.remove("hidden");
-  const auth = ic.live_auth;
-  const state = auth.state || "";
-  const prog = auth.progress || {};
-  const errSuffix = auth.error ? `（提示：${auth.error}）` : "";
-
-  $("ic-auth-pwd-row").classList.toggle("hidden", state !== "need_password");
-  $("ic-auth-mfa-row").classList.toggle("hidden", state !== "need_mfa");
-  $("ic-auth-running-row").classList.toggle("hidden", state !== "waiting");
-
-  const txtEl = $("ic-live-state-text");
-  if (state === "need_password") {
-    txtEl.textContent = `🔑 第 1 步：請直接喺下面輸入你嘅 Apple ID 密碼（唔使開新分頁）${errSuffix}`;
-  } else if (state === "supplied_password" || state === "checking_password") {
-    txtEl.textContent = `⏳ 正在向 Apple 驗證密碼，請留意你部 iPhone 即將彈出「允許登入」通知...`;
-  } else if (state === "need_mfa") {
-    txtEl.textContent = `📱 第 2 步：請喺 iPhone 撳「允許」，然後將顯示嘅 6 位數驗證碼填落下面提交${errSuffix}`;
-  } else if (state === "supplied_mfa" || state === "checking_mfa") {
-    txtEl.textContent = `⏳ 正在驗證 2FA 並建立長效 Session...`;
-  } else if (state === "syncing") {
-    const cnt = prog.photos_counter || 0;
-    const tot = prog.photos_count ? ` / ${prog.photos_count}` : "";
-    const pct = prog.photos_percent ? ` (${prog.photos_percent}%)` : "";
-    const msg = prog.last_message ? ` — ${prog.last_message}` : "";
-    txtEl.textContent = `📥 正在由 iCloud 下載原檔落飛牛：進度 ${cnt}${tot}${pct}（本輪累計已下載 ${auth.downloaded_total || 0} 檔）${msg}`;
-  } else if (state === "waiting") {
-    const mins = Math.max(1, Math.round((prog.waiting_seconds || 0) / 60));
-    txtEl.textContent = `✅ iCloud 已成功登入並自動守護中！本進程已下載 ${auth.downloaded_total || 0} 檔，距離下次自動檢查仲有約 ${mins} 分鐘。`;
-  } else {
-    txtEl.textContent = `ℹ️ icloudpd 狀態：${state}${errSuffix}`;
-  }
-}
-
-function renderSharedAlbumsTable(streams) {
-  const tbody = $("sa-tbody");
-  if (!tbody) return;
-  if (!streams.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="muted">尚未加入任何傳統共享相簿連結</td></tr>`;
-    return;
-  }
-  tbody.innerHTML = streams
-    .map(
-      (s) => `<tr>
-        <td><strong>${esc(s.custom_label || s.stream_name || "未命名共享相簿")}</strong></td>
-        <td><code>${esc(s.token)}</code></td>
-        <td>${Number(s.downloaded_count || 0)} 檔</td>
-        <td class="muted">${esc(s.last_synced_at || "尚未同步")}</td>
-        <td>${
-          s.last_error
-            ? `<span class="badge err" title="${esc(s.last_error)}">失敗：${esc(s.last_error.slice(0, 36))}</span>`
-            : `<span class="badge ok">自動追蹤中</span>`
-        }</td>
-        <td><button type="button" class="btn danger ghost small btn-sa-del" data-token="${esc(s.token)}">移除追蹤</button></td>
-      </tr>`
-    )
-    .join("");
-  tbody.querySelectorAll(".btn-sa-del").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      if (btn.disabled) return;
-      btn.disabled = true;
-      const tok = btn.getAttribute("data-token");
-      try {
-        const res = await api("api/shared-albums/remove", {
-          method: "POST",
-          body: { token: tok },
-        });
-        renderSharedAlbumsTable(res.shared_albums || []);
-        showToast("已移除共享相簿追蹤（已下載嘅相片原檔保留喺飛牛）");
-      } catch (err) {
-        btn.disabled = false;
-        showToast(err.message);
-      }
-    });
-  });
-}
-
-function toggleManagedPanel() {
-  const mode = $("cfg-icloud-mode").value;
-  $("managed-icloud-panel").classList.toggle("hidden", mode !== "managed_cli");
-}
-
-async function saveGoogleSettings() {
-  const payload = {
-    google_oauth: {
-      client_id: $("gp-client-id").value.trim(),
-      client_secret: $("gp-client-secret").value.trim(),
-      redirect_uri: $("gp-redirect-uri").value.trim(),
-      auto_upload_enabled: $("gp-auto-upload").checked,
-    },
-  };
-  await api("api/settings", { method: "POST", body: payload });
-  $("gp-client-secret").value = "";
-}
-
-async function saveICloudManagedCfg() {
-  await api("api/settings", {
-    method: "POST",
-    body: {
-      icloud_pull_mode: $("cfg-icloud-mode").value,
-      icloud_managed: {
-        apple_id: $("ic-apple-id").value.trim(),
-        recent_limit: numInput("ic-recent-limit", 0, 0, 10000000),
-        pypi_mirror: $("ic-pypi-mirror").value.trim() || "https://pypi.org/simple",
-        adp_web_access: $("ic-adp").checked,
-        download_adjusted: $("ic-download-adjusted").checked,
-        sync_shared_library: $("ic-sync-shared-lib").checked,
-        sync_personal_albums: $("ic-sync-albums").checked,
-        include_hidden_album: $("ic-include-hidden").checked,
-      },
-    },
-  });
-}
-
 function pollPickerSession(sessionId, intervalMs, startedAt, errCount) {
   clearTimeout(activePickerTimer);
   if (Date.now() - startedAt > PICKER_MAX_POLL_MS) {
     $("picker-live-status").textContent =
-      "⌛ 揀相會話已逾時（30 分鐘未完成），請重新撳「開啟 Google Photos 揀相」。";
+      "⌛ 揀相會話已逾時（30 分鐘未完成），請重新撳「打開 Google Photos Picker 揀相匯入」。";
     return;
   }
   activePickerTimer = setTimeout(async () => {
@@ -669,7 +455,7 @@ function pollPickerSession(sessionId, intervalMs, startedAt, errCount) {
         return;
       }
       if (st.status === "importing") {
-        box.textContent = `⏳ 已收到你揀選嘅相片，飛牛正在背景下載原檔落 NAS...`;
+        box.textContent = "⏳ 已收到你揀選嘅相片，飛牛正在背景下載原檔並排入直推 iCloud 佇列...";
         pollPickerSession(sessionId, 3000, startedAt, 0);
         return;
       }
@@ -685,14 +471,34 @@ function pollPickerSession(sessionId, intervalMs, startedAt, errCount) {
   }, intervalMs);
 }
 
+async function saveInstantToggle(patchObj, toastMsg) {
+  try {
+    await api("api/settings", { method: "POST", body: patchObj });
+    showToast(toastMsg);
+    await refreshOverview(true);
+  } catch (err) {
+    showToast(err.message);
+    await refreshOverview(true);
+  }
+}
+
 function bindEvents() {
   document.querySelectorAll(".tab").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.getAttribute("data-tab")));
   });
 
   $("btn-jump-del-tab").addEventListener("click", () => switchTab("phase2"));
-  $("cfg-icloud-mode").addEventListener("change", toggleManagedPanel);
+  $("btn-open-settings-drawer").addEventListener("click", () => openSettingsDrawer("paths"));
+  $("btn-ic-open-drawer").addEventListener("click", () => openSettingsDrawer("icloud"));
+  $("btn-ic-open-logs").addEventListener("click", () => openSettingsDrawer("logs"));
+  $("btn-gp-open-paths").addEventListener("click", () => openSettingsDrawer("paths"));
 
+  $("btn-open-gp-wizard").addEventListener("click", () => {
+    const hasCreds = Boolean(((currentSettings.google_oauth || {}).client_id || "").trim());
+    openGoogleWizardDrawer(hasCreds ? 2 : 1);
+  });
+
+  // Admin PIN unlock modal (for fallback port 18680)
   const submitPin = async () => {
     setAdminPin($("pin-input").value);
     $("pin-input").value = "";
@@ -719,128 +525,65 @@ function bindEvents() {
 
   onClick("btn-refresh-diag", refreshDiagnostics);
 
-  onClick("btn-retry-failed", async () => {
+  const retryGoogleFailed = async () => {
     try {
       const res = await api("api/google/retry-failed", { method: "POST", body: {} });
-      showToast(`已重設 ${res.reset_count} 個失敗項目為待上傳，正在啟動重試...`);
+      showToast(`已重設 ${res.reset_count} 個 Google 失敗項目為待上傳！`);
       refreshOverview(false);
     } catch (err) {
       showToast(err.message);
     }
-  });
+  };
+  onClick("btn-retry-failed", retryGoogleFailed);
+  onClick("btn-gp-retry-failed", retryGoogleFailed);
 
-  onClick("btn-save-gp", async () => {
-    try {
-      await saveGoogleSettings();
-      showToast("已儲存 Google OAuth 設定！");
-      refreshOverview(true);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
+  // Instant-save iOS Sliding Switches on Tab 3 (iCloud) & Tab 4 (Google)
+  $("ic-sw-adjusted").addEventListener("change", (ev) =>
+    saveInstantToggle(
+      { icloud_managed: { download_adjusted: ev.target.checked } },
+      ev.target.checked ? "已開啟 original + adjusted 雙版本下載" : "已切換為只下載原檔"
+    )
+  );
+  $("ic-sw-shared-lib").addEventListener("change", (ev) =>
+    saveInstantToggle(
+      { icloud_managed: { sync_shared_library: ev.target.checked } },
+      ev.target.checked ? "已開啟 iOS 16+ 共享圖庫同步" : "已關閉共享圖庫同步"
+    )
+  );
+  $("ic-sw-albums").addEventListener("change", (ev) =>
+    saveInstantToggle(
+      { icloud_managed: { sync_personal_albums: ev.target.checked } },
+      ev.target.checked ? "已開啟個人相簿零空間硬連結分類" : "已關閉個人相簿自動分類"
+    )
+  );
+  $("ic-sw-auto-upload").addEventListener("change", (ev) =>
+    saveInstantToggle(
+      { icloud_bidirectional: { auto_upload_to_icloud: ev.target.checked } },
+      ev.target.checked ? "已開啟飛牛新相自動回推上 iCloud" : "已暫停自動回推 iCloud"
+    )
+  );
+  $("ic-sw-mod-coexist").addEventListener("change", (ev) =>
+    saveInstantToggle(
+      { icloud_bidirectional: { upload_modified_coexist: ev.target.checked } },
+      ev.target.checked ? "已開啟改相「新舊並存」同步" : "已關閉改相自動回推"
+    )
+  );
+  $("ic-sw-semi-delete").addEventListener("change", (ev) =>
+    saveInstantToggle(
+      { icloud_bidirectional: { delete_mode: ev.target.checked ? "semi_auto" : "disabled" } },
+      ev.target.checked ? "已開啟半自動刪相審批保護（保留 30 日）" : "已關閉飛牛刪相回推 iCloud"
+    )
+  );
+  $("gp-auto-upload").addEventListener("change", (ev) =>
+    saveInstantToggle(
+      { google_oauth: { auto_upload_enabled: ev.target.checked } },
+      ev.target.checked ? "已開啟自動備份上 Google Photos" : "已暫停自動備份上 Google Photos"
+    )
+  );
 
-  onClick("btn-oauth-url", async () => {
-    try {
-      await saveGoogleSettings();
-      const res = await api("api/google/oauth/start", { method: "POST", body: {} });
-      window.open(res.auth_url, "_blank", "noopener");
-      showToast("已喺新分頁開啟 Google 授權頁面！");
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  onClick("btn-oauth-exchange", async () => {
-    try {
-      const val = $("gp-paste-url").value.trim();
-      await api("api/google/oauth/exchange", { method: "POST", body: { code_or_url: val } });
-      $("gp-paste-url").value = "";
-      showToast("Google Photos 授權綁定成功！");
-      refreshOverview(true);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  onClick("btn-gp-disconnect", async () => {
-    try {
-      await api("api/google/oauth/disconnect", { method: "POST", body: {} });
-      showToast("已解除 Google Photos 綁定");
-      refreshOverview(true);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  onClick("btn-start-picker", async () => {
-    const box = $("picker-live-status");
-    try {
-      const sess = await api("api/google/picker/start", { method: "POST", body: {} });
-      box.classList.remove("hidden");
-      box.innerHTML = `已建立揀相會話！如果瀏覽器攔截彈窗，請<a href="${esc(sess.picker_uri_autoclose)}" target="_blank" rel="noopener">撳呢度打開 Google Photos 揀相視窗</a>。揀完撳右上角 Done，系統會自動開始下載...`;
-      window.open(sess.picker_uri_autoclose, "_blank", "noopener");
-      pollPickerSession(sess.session_id, (sess.poll_interval_sec || 5) * 1000, Date.now(), 0);
-    } catch (err) {
-      box.classList.remove("hidden");
-      box.textContent = `啟動 Picker 失敗：${err.message}`;
-    }
-  });
-
-  onClick("btn-save-folders", async () => {
-    try {
-      const fnosDirs = $("cfg-fnos-dirs")
-        .value.split("\n")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const pinVal = $("cfg-admin-pin").value.trim();
-      const payload = {
-        icloud_watch_dir: $("cfg-icloud-dir").value.trim(),
-        google_import_dir: $("cfg-gphotos-dir").value.trim(),
-        fnos_photo_dirs: fnosDirs,
-        live_photo_policy: $("cfg-live-policy").value,
-        sync_interval_min: numInput("cfg-interval", 60, 1, 9999),
-        auto_sync_enabled: $("cfg-auto-sync").checked,
-        icloud_pull_mode: $("cfg-icloud-mode").value,
-      };
-      if (pinVal) {
-        payload.security = { admin_pin: pinVal };
-      }
-      await api("api/settings", { method: "POST", body: payload });
-      if (pinVal) {
-        setAdminPin(pinVal);
-      }
-      $("cfg-admin-pin").value = "";
-      showToast("已儲存飛牛目錄與同步策略！");
-      refreshOverview(true);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  onClick("btn-save-ic-cfg", async () => {
-    try {
-      await saveICloudManagedCfg();
-      showToast("已儲存 iCloud 參數！");
-      refreshOverview(true);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  onClick("btn-install-icloudpd", async () => {
-    try {
-      await saveICloudManagedCfg();
-      await api("api/icloud/install-venv", { method: "POST", body: {} });
-      showToast("已喺背景開始安裝 icloudpd，請留意下方進程日誌...");
-      refreshOverview(false);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
+  // iCloud Managed Daemon & Inline 2FA Controls
   onClick("btn-start-ic-daemon", async () => {
     try {
-      await saveICloudManagedCfg();
       await api("api/icloud/start-daemon", { method: "POST", body: {} });
       showToast("已啟動託管 icloudpd 守護進程！");
       setTimeout(() => refreshOverview(false), 1200);
@@ -865,7 +608,7 @@ function bindEvents() {
     try {
       await api("api/icloud/submit-password", { method: "POST", body: { password: pwd } });
       $("ic-pwd-input").value = "";
-      showToast("已提交密碼！請睇實你部 iPhone 彈出嘅「允許」同 6 位數驗證碼...");
+      showToast("已提交密碼！請留意 iPhone 彈出嘅「允許」同 6 位數驗證碼...");
       setTimeout(() => refreshOverview(false), 1500);
     } catch (err) {
       showToast(err.message);
@@ -897,7 +640,6 @@ function bindEvents() {
 
   onClick("btn-discover-libs", async () => {
     try {
-      await saveICloudManagedCfg();
       showToast("正在向 Apple 查詢你帳號下嘅共享圖庫...");
       const res = await api("api/icloud/discover-libraries", { method: "POST", body: {} });
       const s = res.shared_libraries || [];
@@ -914,7 +656,6 @@ function bindEvents() {
 
   onClick("btn-sync-albums-now", async () => {
     try {
-      await saveICloudManagedCfg();
       showToast("正在透過 CloudKit 極速建立個人相簿分類硬連結...");
       const res = await api("api/icloud/sync-albums", { method: "POST", body: {} });
       showToast(`分類完成：共整理 ${res.albums_synced} 個個人相簿（新增連結 ${res.links_created} 張）！`);
@@ -922,6 +663,14 @@ function bindEvents() {
     } catch (err) {
       showToast(err.message);
     }
+  });
+
+  // Shared Album Card Wall Add Popover & Sync
+  $("btn-sa-toggle-add").addEventListener("click", () => {
+    const bar = $("sa-add-bar");
+    const willShow = bar.classList.contains("hidden");
+    bar.classList.toggle("hidden", !willShow);
+    if (willShow) $("sa-url-input").focus();
   });
 
   onClick("btn-sa-add", async () => {
@@ -932,13 +681,14 @@ function bindEvents() {
       showToast("正在連線 Apple 共享相簿伺服器並下載新相...");
       const res = await api("api/shared-albums/add", {
         method: "POST",
-        body: { url_or_token: rawUrl, custom_label: label },
+        body: { url: rawUrl, label },
       });
       $("sa-url-input").value = "";
       $("sa-label-input").value = "";
-      renderSharedAlbumsTable(res.shared_albums || []);
-      const sr = res.sync_result || {};
-      showToast(`共享相簿「${sr.stream_name || ""}」拉取完成！新下載 ${sr.newly_downloaded || 0} 檔。`);
+      $("sa-add-bar").classList.add("hidden");
+      renderSharedAlbumsWall(res.shared_albums || []);
+      const sr = res.sync_result || res.sync || {};
+      showToast(`共享相簿「${sr.stream_name || label || ""}」訂閱成功！新下載 ${sr.newly_downloaded || 0} 檔。`);
       refreshOverview(false);
     } catch (err) {
       showToast(err.message);
@@ -949,7 +699,7 @@ function bindEvents() {
     try {
       showToast("正在檢查全部已訂閱嘅共享相簿...");
       const res = await api("api/shared-albums/sync", { method: "POST", body: {} });
-      renderSharedAlbumsTable(res.shared_albums || []);
+      renderSharedAlbumsWall(res.shared_albums || []);
       showToast(`共享相簿檢查完成，共新下載 ${res.newly_downloaded || 0} 檔！`);
       refreshOverview(false);
     } catch (err) {
@@ -957,155 +707,31 @@ function bindEvents() {
     }
   });
 
-  onClick("btn-save-bidir", async () => {
+  // Google Disconnect & Big Picker CTA
+  onClick("btn-gp-disconnect", async () => {
+    if (!window.confirm("確定解除 Google Photos 帳號授權綁定？")) return;
     try {
-      await api("api/settings", {
-        method: "POST",
-        body: {
-          icloud_bidirectional: {
-            auto_upload_to_icloud: $("bidir-auto-upload").checked,
-            upload_modified_coexist: $("bidir-mod-coexist").checked,
-            delete_mode: $("bidir-delete-mode").value,
-            delete_circuit_breaker: numInput("bidir-cb-limit", 15, 1, 500),
-          },
-        },
-      });
-      showToast("已儲存 iCloud 雙向同步策略！");
+      await api("api/google/oauth/disconnect", { method: "POST", body: {} });
+      showToast("已解除 Google Photos 綁定");
       refreshOverview(true);
     } catch (err) {
       showToast(err.message);
     }
   });
 
-  onClick("btn-ic-push-now", async () => {
+  onClick("btn-start-picker", async () => {
+    const box = $("picker-live-status");
     try {
-      showToast("正在將待推佇列直推上 iCloud Photos...");
-      const res = await api("api/icloud/push-now", { method: "POST", body: { max_items: 30 } });
-      showToast(
-        `iCloud 直推完成：成功上傳 ${res.uploaded || 0} 項` +
-          (res.failed ? `，失敗 ${res.failed} 項` : "！")
-      );
-      refreshQueue();
-      refreshOverview(false);
+      const sess = await api("api/google/picker/start", { method: "POST", body: {} });
+      box.classList.remove("hidden");
+      box.innerHTML = `已建立揀相會話！如果瀏覽器攔截新視窗，請<a href="${esc(sess.picker_uri_autoclose)}" target="_blank" rel="noopener">撳呢度打開 Google Photos 揀相視窗 ↗</a>。揀完撳右上角 Done，飛牛即會自動拉原檔並直推 iCloud...`;
+      window.open(sess.picker_uri_autoclose, "_blank", "noopener");
+      pollPickerSession(sess.session_id, (sess.poll_interval_sec || 5) * 1000, Date.now(), 0);
     } catch (err) {
-      showToast(err.message);
+      box.classList.remove("hidden");
+      box.textContent = `啟動 Picker 失敗：${err.message}`;
     }
   });
-
-  onClick("btn-ic-retry-push", async () => {
-    try {
-      const res = await api("api/icloud/retry-failed-push", { method: "POST", body: {} });
-      showToast(`已重設 ${res.reset_count} 個失敗項目，可撳「立即執行 iCloud 上傳佇列」重試。`);
-      refreshQueue();
-      refreshOverview(false);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  $("del-select-all").addEventListener("change", (ev) => {
-    const checked = ev.target.checked;
-    document.querySelectorAll(".del-row-chk").forEach((chk) => {
-      if (!chk.disabled) chk.checked = checked;
-    });
-  });
-
-  onClick("btn-del-approve-selected", async () => {
-    const ids = Array.from(document.querySelectorAll(".del-row-chk:checked")).map((el) =>
-      Number(el.value)
-    );
-    if (!ids.length) {
-      showToast("請先喺表格左邊勾選要同步刪除嘅相片！");
-      return;
-    }
-    if (!window.confirm(`確定將所選 ${ids.length} 項相片移入 iCloud「最近刪除」？（30 日內仍可喺 iPhone 救回）`)) {
-      return;
-    }
-    try {
-      showToast(`正在將所選 ${ids.length} 項移入 iCloud「最近刪除」...`);
-      const res = await api("api/icloud/deletions/approve", {
-        method: "POST",
-        body: { del_ids: ids },
-      });
-      renderDeleteQueueTable(res.delete_items || []);
-      showToast(
-        `已將 ${res.approved || 0} 項移入 iCloud「最近刪除」` +
-          (res.failed ? `（失敗 ${res.failed} 項）` : "！")
-      );
-      refreshOverview(false);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  onClick("btn-del-approve-all", async () => {
-    if (!window.confirm("確定將「全部」待審批項目移入 iCloud「最近刪除」？\n（建議先逐項檢查清單；30 日內仍可喺 iPhone 救回）")) {
-      return;
-    }
-    try {
-      showToast("正在將全部待審批項目移入 iCloud「最近刪除」...");
-      const res = await api("api/icloud/deletions/approve", {
-        method: "POST",
-        body: { approve_all: true },
-      });
-      renderDeleteQueueTable(res.delete_items || []);
-      showToast(
-        `已將 ${res.approved || 0} 項移入 iCloud「最近刪除」` +
-          (res.failed ? `（失敗 ${res.failed} 項）` : "！")
-      );
-      refreshOverview(false);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  onClick("btn-cb-override", async () => {
-    if (!window.confirm("防誤刪熔斷係為咗防止硬碟未掛載時誤刪。確定係你本人大量刪相，要解除熔斷並載入待審批清單？")) {
-      return;
-    }
-    try {
-      const res = await api("api/icloud/deletions/bypass-circuit-breaker", {
-        method: "POST",
-        body: {},
-      });
-      showToast(res.message || "已解除本輪防誤刪熔斷並重新掃描！");
-      setTimeout(() => {
-        refreshQueue();
-        refreshOverview(false);
-      }, 2200);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  onClick("btn-save-p2", async () => {
-    try {
-      await api("api/settings", {
-        method: "POST",
-        body: {
-          icloud_push_agent: {
-            enabled: $("p2-agent-enabled").checked,
-          },
-        },
-      });
-      showToast("已更新外部 Agent 接口開關！");
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  onClick("btn-rotate-token", async () => {
-    try {
-      const res = await api("api/icloud-agent/rotate-token", { method: "POST", body: {} });
-      $("p2-agent-token").value = res.agent_token;
-      updateCurlPreview(res.agent_token);
-      showToast("已產生新嘅 Agent Bearer Token！");
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  onClick("btn-refresh-queue", () => refreshQueue());
 
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
@@ -1117,6 +743,11 @@ function bindEvents() {
 /* --- Boot --- */
 initTheme();
 initLightbox();
+initDrawers({ onSaved: (force) => refreshOverview(Boolean(force)) });
+initDeletionGallery({
+  onMutated: () => refreshOverview(false),
+  onOpenAdvancedDrawer: (tab) => openSettingsDrawer(tab),
+});
 bindEvents();
 refreshOverview(true).then(() => {
   refreshDiagnostics();

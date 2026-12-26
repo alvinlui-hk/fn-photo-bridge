@@ -796,6 +796,7 @@ class SyncEngine:
                     "limit": cb_limit,
                     "root_dir": root_str,
                     "sample_filenames": [r["filename"] for r in missing_rows[:5]],
+                    "sample_assets": self._format_cb_sample_assets(missing_rows[:12]),
                     "detected_at": time.time(),
                 }
                 warnings.append(
@@ -860,6 +861,7 @@ class SyncEngine:
                 "missing_count": len(eligible_deletes),
                 "limit": cb_limit,
                 "sample_filenames": [p["filename"] for p, _ in eligible_deletes[:5]],
+                "sample_assets": self._format_cb_sample_assets([p for p, _ in eligible_deletes[:12]]),
                 "detected_at": time.time(),
             }
             warnings.append(
@@ -958,6 +960,23 @@ class SyncEngine:
 
         return {"uploaded": uploaded, "failed": failed, "errors": errors}
 
+    @staticmethod
+    def _format_cb_sample_assets(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return [
+            {
+                "asset_id": int(r["id"]),
+                "filename": str(r.get("filename") or ""),
+                "rel_path": str(r.get("rel_path") or ""),
+                "file_size": int(r.get("file_size") or 0),
+                "live_role": str(r.get("live_role") or "standalone"),
+                "media_kind": str(r.get("media_kind") or "photo"),
+                "ext": str(r.get("ext") or ""),
+                "icloud_master_id": r.get("icloud_master_id"),
+                "captured_at": r.get("captured_at"),
+            }
+            for r in rows
+        ]
+
     def approve_icloud_deletions(
         self,
         del_ids: Optional[List[int]] = None,
@@ -968,14 +987,9 @@ class SyncEngine:
         ic_watch_str = (cfg.get("icloud_watch_dir") or "").strip()
         ic_watch_root = Path(ic_watch_str).resolve() if ic_watch_str else None
 
-        candidates = self.db.list_icloud_delete_queue(limit=500)
-        targets: List[Dict[str, Any]] = []
-        id_set = {int(x) for x in (del_ids or [])}
-        for row in candidates:
-            if row["status"] not in ("pending_approval", "failed"):
-                continue
-            if approve_all or int(row["del_id"]) in id_set:
-                targets.append(row)
+        targets = self.db.list_actionable_icloud_deletions(
+            del_ids=del_ids, all_actionable=approve_all
+        )
 
         if not targets:
             return {"approved": 0, "failed": 0, "errors": []}
@@ -1053,7 +1067,44 @@ class SyncEngine:
             cpl_asset_id=cpl_asset,
             cpl_master_id=cpl_master,
         )
-        return {"restored": True, "abs_path": str(dest_path), "filename": item["filename"]}
+        return {
+            "restored": True,
+            "del_id": del_id,
+            "abs_path": str(dest_path),
+            "filename": item["filename"],
+        }
+
+    def restore_icloud_deletions(
+        self,
+        del_ids: Optional[List[int]] = None,
+        restore_all: bool = False,
+    ) -> Dict[str, Any]:
+        """Batch-restore multiple pending deletions back onto fnOS disk."""
+        targets = self.db.list_actionable_icloud_deletions(
+            del_ids=del_ids, all_actionable=restore_all
+        )
+        if not targets:
+            return {"restored": False, "restored_count": 0, "failed": 0, "errors": []}
+
+        restored_count = 0
+        failed_count = 0
+        errors: List[str] = []
+        last_restored: Dict[str, Any] = {}
+        for item in targets:
+            did = int(item["del_id"])
+            try:
+                last_restored = self.restore_icloud_deletion(did)
+                restored_count += 1
+            except Exception as exc:
+                failed_count += 1
+                errors.append(f"{item['filename']}: {exc}")
+        return {
+            "restored": restored_count > 0,
+            "restored_count": restored_count,
+            "failed": failed_count,
+            "errors": errors,
+            **(last_restored if restored_count == 1 else {}),
+        }
 
     def dismiss_icloud_deletion(self, del_id: int) -> Dict[str, Any]:
         """Dismiss a pending iCloud deletion (leave iCloud untouched, do not restore locally)."""
@@ -1069,6 +1120,23 @@ class SyncEngine:
                     pass
         self.db.resolve_icloud_delete_item(del_id, "dismissed")
         return {"dismissed": True, "del_id": del_id}
+
+    def dismiss_icloud_deletions(
+        self,
+        del_ids: Optional[List[int]] = None,
+        dismiss_all: bool = False,
+    ) -> Dict[str, Any]:
+        """Batch-dismiss multiple pending deletions without modifying iCloud or local files."""
+        targets = self.db.list_actionable_icloud_deletions(
+            del_ids=del_ids, all_actionable=dismiss_all
+        )
+        if not targets:
+            return {"dismissed": False, "dismissed_count": 0}
+        dismissed_count = 0
+        for item in targets:
+            self.dismiss_icloud_deletion(int(item["del_id"]))
+            dismissed_count += 1
+        return {"dismissed": dismissed_count > 0, "dismissed_count": dismissed_count}
 
     # ------------------------------------------------------------------
     # Google Photos Picker Workflow

@@ -6,6 +6,7 @@ import base64
 import hashlib
 import http.client
 import json
+import os
 import re
 import secrets
 import ssl
@@ -87,6 +88,17 @@ class GooglePhotosClient:
         self._ssl_ctx = ssl.create_default_context()
         # Indirection so tests can avoid real sleeps.
         self._sleep = time.sleep
+        self._token_endpoint = (
+            os.environ.get("PB_GOOGLE_OAUTH_TOKEN_URL") or GOOGLE_TOKEN_ENDPOINT
+        ).strip()
+        self._library_base = (
+            os.environ.get("PB_GOOGLE_LIBRARY_BASE_URL") or f"https://{LIBRARY_API_HOST}"
+        ).strip().rstrip("/")
+        self._picker_base = (
+            os.environ.get("PB_GOOGLE_PICKER_BASE_URL") or PICKER_API_BASE
+        ).strip().rstrip("/")
+        if os.environ.get("PB_FAST_RETRY") == "1":
+            self._sleep = lambda _s: None
 
     def connection_status(self) -> Dict[str, Any]:
         cfg = self.config_mgr.load().get("google_oauth", {})
@@ -189,7 +201,7 @@ class GooglePhotosClient:
         if pkce.get("code_verifier"):
             form["code_verifier"] = pkce["code_verifier"]
 
-        token_resp = self._post_form(GOOGLE_TOKEN_ENDPOINT, form)
+        token_resp = self._post_form(self._token_endpoint, form)
         now = int(time.time())
         expires_in = int(token_resp.get("expires_in", 3600))
         existing = self.config_mgr.load_google_tokens()
@@ -233,7 +245,7 @@ class GooglePhotosClient:
                 "refresh_token": refresh_token,
                 "grant_type": "refresh_token",
             }
-            resp = self._post_form(GOOGLE_TOKEN_ENDPOINT, form)
+            resp = self._post_form(self._token_endpoint, form)
             tokens["access_token"] = resp["access_token"]
             tokens["expires_at"] = int(time.time()) + int(resp.get("expires_in", 3600))
             if resp.get("scope"):
@@ -268,12 +280,24 @@ class GooglePhotosClient:
         auth_retried = False
         attempts = 3
         attempt = 0
+        lib_parsed = urllib.parse.urlparse(self._library_base)
+        lib_scheme = (lib_parsed.scheme or "https").lower()
+        lib_host = lib_parsed.hostname or LIBRARY_API_HOST
+        lib_port = lib_parsed.port
+        lib_prefix = lib_parsed.path.rstrip("/")
         while attempt < attempts:
             attempt += 1
             token = self.get_valid_access_token()
-            conn = http.client.HTTPSConnection(LIBRARY_API_HOST, timeout=300, context=self._ssl_ctx)
+            if lib_scheme == "http":
+                conn: http.client.HTTPConnection = http.client.HTTPConnection(
+                    lib_host, lib_port or 80, timeout=300
+                )
+            else:
+                conn = http.client.HTTPSConnection(
+                    lib_host, lib_port or 443, timeout=300, context=self._ssl_ctx
+                )
             try:
-                conn.putrequest("POST", "/v1/uploads")
+                conn.putrequest("POST", f"{lib_prefix}/v1/uploads")
                 conn.putheader("Authorization", f"Bearer {token}")
                 conn.putheader("Content-Type", "application/octet-stream")
                 conn.putheader("Content-Length", str(file_size))
@@ -342,7 +366,7 @@ class GooglePhotosClient:
                 try:
                     resp = self._api_json(
                         "POST",
-                        f"https://{LIBRARY_API_HOST}/v1/mediaItems:batchCreate",
+                        f"{self._library_base}/v1/mediaItems:batchCreate",
                         payload,
                     )
                 except GooglePhotosError as exc:
@@ -381,7 +405,7 @@ class GooglePhotosClient:
 
     def create_picker_session(self) -> Dict[str, Any]:
         req_id = str(uuid.uuid4())
-        url = f"{PICKER_API_BASE}/sessions?requestId={urllib.parse.quote(req_id)}"
+        url = f"{self._picker_base}/sessions?requestId={urllib.parse.quote(req_id)}"
         resp = self._api_json("POST", url, {})
         session_id = resp.get("id")
         picker_uri = resp.get("pickerUri")
@@ -398,7 +422,7 @@ class GooglePhotosClient:
         }
 
     def get_picker_session(self, session_id: str) -> Dict[str, Any]:
-        url = f"{PICKER_API_BASE}/sessions/{urllib.parse.quote(session_id)}"
+        url = f"{self._picker_base}/sessions/{urllib.parse.quote(session_id)}"
         resp = self._api_json("GET", url)
         polling = resp.get("pollingConfig") or {}
         return {
@@ -409,7 +433,7 @@ class GooglePhotosClient:
         }
 
     def delete_picker_session(self, session_id: str) -> None:
-        url = f"{PICKER_API_BASE}/sessions/{urllib.parse.quote(session_id)}"
+        url = f"{self._picker_base}/sessions/{urllib.parse.quote(session_id)}"
         try:
             self._api_json("DELETE", url)
         except GooglePhotosError:
@@ -422,7 +446,7 @@ class GooglePhotosClient:
             params = {"sessionId": session_id, "pageSize": "100"}
             if page_token:
                 params["pageToken"] = page_token
-            url = f"{PICKER_API_BASE}/mediaItems?{urllib.parse.urlencode(params)}"
+            url = f"{self._picker_base}/mediaItems?{urllib.parse.urlencode(params)}"
             resp = self._api_json("GET", url)
             batch = resp.get("mediaItems") or []
             items.extend(batch)

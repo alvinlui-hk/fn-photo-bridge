@@ -8,6 +8,8 @@ PKG_ETC="${TRIM_PKGETC:-${APP_DEST}/../_local_etc}"
 PKG_VAR="${TRIM_PKGVAR:-${APP_DEST}/../_local_var}"
 PKG_TMP="${TRIM_PKGTMP:-${APP_DEST}/../_local_tmp}"
 SERVICE_PORT="${TRIM_SERVICE_PORT:-18680}"
+GATEWAY_SOCKET="${APP_DEST}/app.sock"
+GATEWAY_PREFIX="/app/fn-photo-bridge"
 
 mkdir -p "${PKG_ETC}" "${PKG_VAR}" "${PKG_TMP}"
 
@@ -96,6 +98,8 @@ start_process() {
     nohup "${py_bin}" "${entry}" \
         --host "0.0.0.0" \
         --port "${SERVICE_PORT}" \
+        --unix-socket "${GATEWAY_SOCKET}" \
+        --gateway-prefix "${GATEWAY_PREFIX}" \
         --etc "${PKG_ETC}" \
         --var "${PKG_VAR}" \
         --tmp "${PKG_TMP}" \
@@ -140,6 +144,7 @@ stop_process() {
         fi
         rm -f "${PID_FILE}"
     fi
+    rm -f "${GATEWAY_SOCKET}" 2>/dev/null || true
     if [ -r "${PKG_VAR}/icloudpd.pid" ]; then
         local ic_pgid
         ic_pgid="$(head -n 1 "${PKG_VAR}/icloudpd.pid" 2>/dev/null | tr -d '[:space:]')"

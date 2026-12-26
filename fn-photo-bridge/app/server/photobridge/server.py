@@ -13,6 +13,7 @@ import logging
 import mimetypes
 import os
 import secrets
+import socketserver
 import threading
 import time
 import urllib.parse
@@ -40,15 +41,24 @@ PIN_COOKIE_NAME = "pb_pin_auth"
 PIN_FAIL_WINDOW_SEC = 300.0
 PIN_FAIL_MAX = 15
 PIN_LOCKOUT_SEC = 300.0
+DEFAULT_GATEWAY_PREFIX = "/app/fn-photo-bridge"
 
 
 class BadRequest(ValueError):
     """Client error whose message is safe to show to the user."""
 
 
+def _normalize_gateway_prefix(raw_prefix: str) -> str:
+    cleaned = (raw_prefix or "").strip()
+    if not cleaned or cleaned == "/":
+        return ""
+    return "/" + cleaned.strip("/")
+
+
 class PhotoBridgeHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    is_gateway_socket = False
 
     def __init__(
         self,
@@ -59,6 +69,7 @@ class PhotoBridgeHTTPServer(ThreadingHTTPServer):
         gphotos: GooglePhotosClient,
         icloud: ICloudPullManager,
         engine: SyncEngine,
+        gateway_prefix: str = DEFAULT_GATEWAY_PREFIX,
     ) -> None:
         self.www_dir = Path(www_dir).resolve()
         self.config_mgr = config_mgr
@@ -66,6 +77,8 @@ class PhotoBridgeHTTPServer(ThreadingHTTPServer):
         self.gphotos = gphotos
         self.icloud = icloud
         self.engine = engine
+        self.gateway_prefix = _normalize_gateway_prefix(gateway_prefix)
+        self.is_gateway_socket = False
         self.thumbs = ThumbService(
             var_dir=config_mgr.var_dir,
             db=db,
@@ -121,8 +134,76 @@ class PhotoBridgeHTTPServer(ThreadingHTTPServer):
             self._pin_failures.pop(client_ip, None)
 
 
+def create_unix_gateway_server(
+    socket_path: Path,
+    shared_from: PhotoBridgeHTTPServer,
+) -> socketserver.BaseServer:
+    """
+    Create a multi-threaded Unix Domain Socket HTTP server for fnOS Unified Gateway
+    that shares state, single-flight locks, and thumbnail cache with the TCP server.
+    """
+    if not hasattr(socketserver, "UnixStreamServer"):
+        raise OSError("Unix domain sockets are not supported on this platform.")
+
+    resolved_sock = Path(socket_path)
+    resolved_sock.parent.mkdir(parents=True, exist_ok=True)
+    if resolved_sock.exists() or resolved_sock.is_symlink():
+        resolved_sock.unlink()
+
+    class PhotoBridgeUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+        is_gateway_socket = True
+
+        def __init__(self) -> None:
+            self.socket_file = resolved_sock
+            self.server_name = "fnos-gateway-unix"
+            self.server_port = 0
+            self.www_dir = shared_from.www_dir
+            self.config_mgr = shared_from.config_mgr
+            self.db = shared_from.db
+            self.gphotos = shared_from.gphotos
+            self.icloud = shared_from.icloud
+            self.engine = shared_from.engine
+            self.thumbs = shared_from.thumbs
+            self.gateway_prefix = shared_from.gateway_prefix
+            self.cookie_secret = shared_from.cookie_secret
+            self._pin_fail_lock = shared_from._pin_fail_lock
+            self._pin_failures = shared_from._pin_failures
+            self._pin_lockout_until = shared_from._pin_lockout_until
+            self._op_locks = shared_from._op_locks
+            self._op_locks_guard = shared_from._op_locks_guard
+            self.deletion_lock = shared_from.deletion_lock
+            super().__init__(str(resolved_sock), PhotoBridgeRequestHandler)
+
+        def op_lock(self, name: str) -> threading.Lock:
+            return shared_from.op_lock(name)
+
+        def pin_locked_for(self, client_ip: str) -> float:
+            return shared_from.pin_locked_for(client_ip)
+
+        def record_pin_failure(self, client_ip: str) -> None:
+            shared_from.record_pin_failure(client_ip)
+
+        def record_pin_success(self, client_ip: str) -> None:
+            shared_from.record_pin_success(client_ip)
+
+        def server_close(self) -> None:
+            super().server_close()
+            with contextlib.suppress(OSError):
+                if self.socket_file.exists() or self.socket_file.is_symlink():
+                    self.socket_file.unlink()
+
+    return PhotoBridgeUnixHTTPServer()
+
+
 class PhotoBridgeRequestHandler(BaseHTTPRequestHandler):
     server: PhotoBridgeHTTPServer
+
+    def address_string(self) -> str:
+        ca = self.client_address
+        if isinstance(ca, tuple) and ca:
+            return str(ca[0])
+        return "unix-gateway"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         # Keep access logs concise
@@ -187,6 +268,53 @@ class PhotoBridgeRequestHandler(BaseHTTPRequestHandler):
 
     # --- Admin auth (optional PIN) & CSRF ---
 
+    def _gateway_identity(self) -> Optional[Dict[str, Any]]:
+        """
+        Return fnOS Unified Gateway user context ONLY when the request arrived over the local
+        Unix Domain Socket. Requests on TCP port 18680 NEVER trust X-Trim-* headers.
+        """
+        if not getattr(self.server, "is_gateway_socket", False):
+            return None
+        uid = (self.headers.get("X-Trim-Userid") or "").strip()
+        uname = (self.headers.get("X-Trim-Username") or "").strip()
+        raw_admin = (self.headers.get("X-Trim-Isadmin") or "").strip().lower()
+        if not uid and not uname and not raw_admin:
+            return None
+        return {
+            "uid": uid,
+            "username": uname,
+            "is_admin": raw_admin == "true",
+        }
+
+    def _auth_context_payload(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
+        gw = self._gateway_identity()
+        pin_set = bool(str((cfg.get("security") or {}).get("admin_pin") or "").strip())
+        return {
+            "via_gateway": gw is not None,
+            "gateway_uid": gw["uid"] if gw else "",
+            "gateway_username": gw["username"] if gw else "",
+            "is_admin": gw["is_admin"] if gw else True,
+            "pin_configured": pin_set,
+        }
+
+    def _require_gateway_admin(self, as_html: bool = False) -> bool:
+        """
+        Enforce X-Trim-Isadmin: true for dangerous / state-mutating operations when accessed
+        through the fnOS Unified Gateway. Direct TCP port requests are guarded by _check_admin_pin.
+        """
+        gw = self._gateway_identity()
+        if gw is None or gw["is_admin"]:
+            return True
+        msg = "此操作需要飛牛系統管理員權限（X-Trim-Isadmin: true）"
+        if as_html:
+            self._send_html(f"<h3>{html.escape(msg)}</h3>", status=HTTPStatus.FORBIDDEN)
+        else:
+            self._send_json(
+                {"error": msg, "admin_required": True},
+                status=HTTPStatus.FORBIDDEN,
+            )
+        return False
+
     def _pin_cookie_value(self, pin: str) -> str:
         return hmac.new(self.server.cookie_secret, pin.encode("utf-8"), hashlib.sha256).hexdigest()
 
@@ -205,12 +333,15 @@ class PhotoBridgeRequestHandler(BaseHTTPRequestHandler):
         return hmac.compare_digest(morsel.value.encode("utf-8"), self._pin_cookie_value(pin).encode("utf-8"))
 
     def _check_admin_pin(self, allow_cookie: bool = False) -> bool:
+        if self._gateway_identity() is not None:
+            # Session already authenticated by fnOS Unified Gateway before forwarding to app.sock.
+            return True
         cfg = self.server.config_mgr.load()
         pin = str((cfg.get("security") or {}).get("admin_pin") or "").strip()
         if not pin:
             return True
         self._pin_lockout_remaining = 0.0
-        client_ip = str(self.client_address[0]) if self.client_address else "?"
+        client_ip = self.address_string()
         remaining = self.server.pin_locked_for(client_ip)
         if remaining > 0:
             self._pin_lockout_remaining = remaining
@@ -356,13 +487,14 @@ class PhotoBridgeRequestHandler(BaseHTTPRequestHandler):
             self._send_internal_error(exc)
 
     def _do_GET(self) -> None:
-        parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
-        qs = urllib.parse.parse_qs(parsed.query)
+        routed = self._resolve_routed_path(allow_slash_redirect=True)
+        if routed is None:
+            return
+        path, qs, req_prefix, inner_raw_path = routed
 
         # 1) Direct Google OAuth browser callback
         if path == "/oauth/google/callback":
-            self._handle_oauth_callback(qs)
+            self._handle_oauth_callback(qs, inner_raw_path=inner_raw_path)
             return
 
         # 2) Health endpoint
@@ -408,7 +540,9 @@ class PhotoBridgeRequestHandler(BaseHTTPRequestHandler):
             if not self._check_admin_pin(allow_cookie=True):
                 self._send_pin_required(as_html=True)
                 return
-            self._proxy_icloud_webui("GET", self.path, None)
+            if not self._require_gateway_admin(as_html=True):
+                return
+            self._proxy_icloud_webui("GET", inner_raw_path, None, req_prefix=req_prefix)
             return
 
         if path == "/api/media/thumb":
@@ -429,8 +563,10 @@ class PhotoBridgeRequestHandler(BaseHTTPRequestHandler):
         self._serve_static(path)
 
     def _do_POST(self) -> None:
-        parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
+        routed = self._resolve_routed_path(allow_slash_redirect=False)
+        if routed is None:
+            return
+        path, _qs, req_prefix, inner_raw_path = routed
 
         # Phase 2 iCloud Push Agent ACK
         if path == "/api/v1/agent/icloud/ack":
@@ -464,6 +600,8 @@ class PhotoBridgeRequestHandler(BaseHTTPRequestHandler):
             if not self._check_admin_pin():
                 self._send_pin_required()
                 return
+            if not self._require_gateway_admin():
+                return
             if not self._csrf_ok(require_json=True):
                 self._send_json(
                     {"error": "已拒絕跨站請求（需要 Content-Type: application/json 嘅同源請求）"},
@@ -477,6 +615,8 @@ class PhotoBridgeRequestHandler(BaseHTTPRequestHandler):
             if not self._check_admin_pin(allow_cookie=True):
                 self._send_pin_required(as_html=True)
                 return
+            if not self._require_gateway_admin(as_html=True):
+                return
             if not self._csrf_ok(require_json=False):
                 self._send_html("<h3>已拒絕跨站請求</h3>", status=HTTPStatus.FORBIDDEN)
                 return
@@ -486,10 +626,36 @@ class PhotoBridgeRequestHandler(BaseHTTPRequestHandler):
                 self._send_html(f"<h3>{html.escape(str(exc))}</h3>", status=HTTPStatus.BAD_REQUEST)
                 return
             raw_body = self.rfile.read(length) if length > 0 else b""
-            self._proxy_icloud_webui("POST", self.path, raw_body)
+            self._proxy_icloud_webui("POST", inner_raw_path, raw_body, req_prefix=req_prefix)
             return
 
         self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+
+    def _resolve_routed_path(
+        self, allow_slash_redirect: bool
+    ) -> Optional[tuple[str, Dict[str, List[str]], str, str]]:
+        parsed = urllib.parse.urlparse(self.path)
+        raw_path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        gw_prefix = getattr(self.server, "gateway_prefix", "") or ""
+
+        if gw_prefix and raw_path == gw_prefix:
+            if allow_slash_redirect:
+                target = f"{gw_prefix}/" + (f"?{parsed.query}" if parsed.query else "")
+                self.send_response(HTTPStatus.FOUND)
+                self.send_header("Location", target)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return None
+            inner_raw = "/" + (f"?{parsed.query}" if parsed.query else "")
+            return "/", qs, gw_prefix, inner_raw
+
+        if gw_prefix and raw_path.startswith(gw_prefix + "/"):
+            inner_path = raw_path[len(gw_prefix) :]
+            inner_raw = self.path[len(gw_prefix) :]
+            return inner_path, qs, gw_prefix, inner_raw
+
+        return raw_path, qs, "", self.path
 
     def _handle_admin_get(self, path: str, qs: Dict[str, list[str]]) -> None:
         if path == "/api/status":
@@ -523,6 +689,7 @@ class PhotoBridgeRequestHandler(BaseHTTPRequestHandler):
             self._send_json(
                 {
                     "version": __version__,
+                    "auth_context": self._auth_context_payload(cfg),
                     "runtime": rt,
                     "connections": {
                         "icloud": {
@@ -577,6 +744,7 @@ class PhotoBridgeRequestHandler(BaseHTTPRequestHandler):
             self._send_json(
                 {
                     "version": __version__,
+                    "auth_context": self._auth_context_payload(cfg),
                     "runtime": self.server.engine.runtime_state(),
                     "stats": self.server.db.get_dashboard_stats(),
                     "google": self.server.gphotos.connection_status(),
@@ -590,8 +758,22 @@ class PhotoBridgeRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/icloud-queue":
-            items = self.server.db.list_icloud_queue_preview(limit=60)
-            del_items = self.server.db.list_icloud_delete_queue(limit=120)
+            raw_push_limit = (qs.get("push_limit", ["60"])[0] or "60").strip()
+            push_limit = max(1, min(200, int(raw_push_limit))) if raw_push_limit.isdigit() else 60
+            raw_del_limit = (qs.get("del_limit", ["120"])[0] or "120").strip()
+            del_limit = max(1, min(200, int(raw_del_limit))) if raw_del_limit.isdigit() else 120
+            raw_del_offset = (qs.get("del_offset", ["0"])[0] or "0").strip()
+            del_offset = max(0, int(raw_del_offset)) if raw_del_offset.isdigit() else 0
+            del_status = (qs.get("del_status", [""])[0] or "").strip()
+
+            items = self.server.db.list_icloud_queue_preview(limit=push_limit)
+            del_items = self.server.db.list_icloud_delete_queue(
+                status_filter=del_status or None,
+                limit=del_limit,
+                offset=del_offset,
+            )
+            cnt_info = self.server.db.count_icloud_delete_queue(status_filter=del_status or None)
+            del_total = int(cnt_info["total_filtered"])
             cfg = self.server.config_mgr.load()
             self._send_json(
                 {
@@ -601,6 +783,11 @@ class PhotoBridgeRequestHandler(BaseHTTPRequestHandler):
                     "circuit_breaker": self.server.engine.runtime_state().get("circuit_breaker"),
                     "items": items,
                     "delete_items": del_items,
+                    "delete_total": del_total,
+                    "delete_offset": del_offset,
+                    "delete_limit": del_limit,
+                    "delete_has_more": (del_offset + len(del_items)) < del_total,
+                    "delete_counts": cnt_info["by_status"],
                 }
             )
             return
@@ -781,7 +968,9 @@ class PhotoBridgeRequestHandler(BaseHTTPRequestHandler):
                     if not owned:
                         self._send_busy()
                         return
-                    res = self.server.icloud.discover_libraries()
+                    res = self.server.icloud.discover_libraries(
+                        cloudkit_client=self.server.engine.cloudkit
+                    )
                 self._send_json({"ok": True, **res})
                 return
 
@@ -798,8 +987,8 @@ class PhotoBridgeRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/shared-albums/add":
-                raw_url = str(body.get("url", ""))
-                custom_label = str(body.get("label", "")).strip()[:120]
+                raw_url = str(body.get("url") or body.get("url_or_token") or "")
+                custom_label = str(body.get("label") or body.get("custom_label") or "").strip()[:120]
                 ic_root = self._shared_albums_root()
                 token, canonical_url = extract_shared_album_token(raw_url)
                 with self._single_flight("shared-albums") as owned:
@@ -814,6 +1003,7 @@ class PhotoBridgeRequestHandler(BaseHTTPRequestHandler):
                         "ok": True,
                         "stream": row,
                         "sync": sync_res,
+                        "sync_result": sync_res,
                         "shared_albums": self.server.db.list_shared_album_streams(),
                     }
                 )
@@ -913,15 +1103,32 @@ class PhotoBridgeRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/icloud/deletions/restore":
-                del_id = self._body_del_id(body)
-                with self._deletion_guard() as owned:
-                    if not owned:
-                        self._send_busy()
-                        return
-                    item = self.server.db.get_icloud_delete_item(del_id)
-                    if item and item.get("status") == "restored_local":
-                        raise BadRequest("呢筆記錄已經救回咗，唔使重複操作。")
-                    res = self.server.engine.restore_icloud_deletion(del_id)
+                raw_ids = body.get("del_ids")
+                restore_all = body.get("restore_all") is True
+                if raw_ids is not None or restore_all:
+                    if raw_ids is not None and not isinstance(raw_ids, list):
+                        raise BadRequest("del_ids 必須係數字清單")
+                    del_ids = [int(x) for x in (raw_ids or []) if str(x).isdigit()]
+                    if not del_ids and not restore_all:
+                        raise BadRequest("請先揀選要救回嘅相片")
+                    with self._deletion_guard() as owned:
+                        if not owned:
+                            self._send_busy()
+                            return
+                        res = self.server.engine.restore_icloud_deletions(
+                            del_ids=del_ids, restore_all=restore_all
+                        )
+                else:
+                    del_id = self._body_del_id(body)
+                    with self._deletion_guard() as owned:
+                        if not owned:
+                            self._send_busy()
+                            return
+                        item = self.server.db.get_icloud_delete_item(del_id)
+                        if item and item.get("status") == "restored_local":
+                            raise BadRequest("呢筆記錄已經救回咗，唔使重複操作。")
+                        single_res = self.server.engine.restore_icloud_deletion(del_id)
+                        res = {"restored_count": 1, "failed": 0, "errors": [], **single_res}
                 self._send_json(
                     {
                         "ok": True,
@@ -932,16 +1139,33 @@ class PhotoBridgeRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/icloud/deletions/dismiss":
-                del_id = self._body_del_id(body)
-                with self._deletion_guard() as owned:
-                    if not owned:
-                        self._send_busy()
-                        return
-                    item = self.server.db.get_icloud_delete_item(del_id)
-                    if item and item.get("status") not in ("pending_approval", "failed"):
-                        # e.g. already deleted on iCloud -> "dismissed" would mislabel the record
-                        raise BadRequest("呢筆記錄已經處理咗，唔可以再忽略。")
-                    res = self.server.engine.dismiss_icloud_deletion(del_id)
+                raw_ids = body.get("del_ids")
+                dismiss_all = body.get("dismiss_all") is True
+                if raw_ids is not None or dismiss_all:
+                    if raw_ids is not None and not isinstance(raw_ids, list):
+                        raise BadRequest("del_ids 必須係數字清單")
+                    del_ids = [int(x) for x in (raw_ids or []) if str(x).isdigit()]
+                    if not del_ids and not dismiss_all:
+                        raise BadRequest("請先揀選要忽略嘅項目")
+                    with self._deletion_guard() as owned:
+                        if not owned:
+                            self._send_busy()
+                            return
+                        res = self.server.engine.dismiss_icloud_deletions(
+                            del_ids=del_ids, dismiss_all=dismiss_all
+                        )
+                else:
+                    del_id = self._body_del_id(body)
+                    with self._deletion_guard() as owned:
+                        if not owned:
+                            self._send_busy()
+                            return
+                        item = self.server.db.get_icloud_delete_item(del_id)
+                        if item and item.get("status") not in ("pending_approval", "failed"):
+                            # e.g. already deleted on iCloud -> "dismissed" would mislabel the record
+                            raise BadRequest("呢筆記錄已經處理咗，唔可以再忽略。")
+                        single_res = self.server.engine.dismiss_icloud_deletion(del_id)
+                        res = {"dismissed_count": 1, **single_res}
                 self._send_json(
                     {
                         "ok": True,
@@ -998,7 +1222,9 @@ class PhotoBridgeRequestHandler(BaseHTTPRequestHandler):
             if acquired:
                 self.server.deletion_lock.release()
 
-    def _handle_oauth_callback(self, qs: Dict[str, list[str]]) -> None:
+    def _handle_oauth_callback(
+        self, qs: Dict[str, list[str]], inner_raw_path: Optional[str] = None
+    ) -> None:
         if "error" in qs:
             err = html.escape(qs["error"][0])
             self._send_html(
@@ -1026,7 +1252,9 @@ class PhotoBridgeRequestHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            self.server.gphotos.exchange_code_or_url(self.path, expected_state_check=True)
+            self.server.gphotos.exchange_code_or_url(
+                inner_raw_path or self.path, expected_state_check=True
+            )
             self._send_html(
                 "<!doctype html><html><meta charset='utf-8'><body style='font-family:sans-serif;padding:2rem'>"
                 "<h2>✅ Google Photos 授權成功！</h2>"
@@ -1042,11 +1270,18 @@ class PhotoBridgeRequestHandler(BaseHTTPRequestHandler):
                 status=400,
             )
 
-    def _proxy_icloud_webui(self, method: str, full_path: str, body: Optional[bytes]) -> None:
+    def _proxy_icloud_webui(
+        self,
+        method: str,
+        full_path: str,
+        body: Optional[bytes],
+        req_prefix: str = "",
+    ) -> None:
         """Reverse-proxy /icloud-webui/* to managed icloudpd listening on webui_bind_host:8080."""
         upstream_path = full_path[len("/icloud-webui") :]
         if not upstream_path.startswith("/"):
             upstream_path = "/" + upstream_path
+        proxy_base = f"{req_prefix}/icloud-webui"
         bind_host = self.server.icloud.webui_bind_host or "127.0.0.1"
         conn = http.client.HTTPConnection(bind_host, 8080, timeout=15)
         try:
@@ -1072,7 +1307,7 @@ class PhotoBridgeRequestHandler(BaseHTTPRequestHandler):
                     "fetch('/",
                     'fetch("/',
                 ):
-                    txt = txt.replace(attr, attr[:-1] + "/icloud-webui/")
+                    txt = txt.replace(attr, attr[:-1] + f"{proxy_base}/")
                 data = txt.encode("utf-8")
 
             self.send_response(resp.status)
@@ -1080,7 +1315,7 @@ class PhotoBridgeRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             if loc:
                 if loc.startswith("/"):
-                    loc = "/icloud-webui" + loc
+                    loc = proxy_base + loc
                 self.send_header("Location", loc)
             self.end_headers()
             self._safe_write(data)

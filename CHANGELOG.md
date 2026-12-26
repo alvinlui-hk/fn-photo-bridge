@@ -5,6 +5,33 @@ This project adheres to [Semantic Versioning](https://semver.org/lang/zh-TW/).
 
 ---
 
+## [0.5.0] - 2026-12-26
+
+### Added
+- **待刪審批相片畫廊 (`gallery.js`) 與懸浮毛玻璃批次操作欄**：
+  - 支援縮圖網格（Grid）與明細列表（List）視圖一鍵切換並自動記憶偏好，每張相片直觀顯示 `LIVE` 標章、修改時間、檔案大小與原資料夾標籤；
+  - 高清 Lightbox 大圖預覽新增**手機觸控左右滑動翻頁**（配合鍵盤 `←` / `→` 方向鍵）及預覽窗內直接執行單張「↩️ 救回飛牛」或「🗑️ 刪 iCloud」；
+  - 多選相片後底部自動浮出毛玻璃批次操作欄，支援**批次救回飛牛**、**批次確認刪 iCloud（移入最近刪除保留 30 日）**與**批次忽略記錄**（均附二次確認保護）；
+  - **防誤刪熔斷視覺化警示卡**：觸發 15 張大量刪除熔斷或硬碟未掛載保護時，紅色警示卡直接附帶受影響相片縮圖預覽，核對更直觀；
+  - 大量待審項目採用 `IntersectionObserver` 分頁懶加載（每頁 48 張），保持十萬級相庫流暢滾動。
+- **全站無長表單化 (Formless Bento UI) 與右側滑出設定抽屜 (`drawers.js`)**：
+  - **iCloud 雙向中樞頁**：重構為 Apple ID 守護狀態大卡（含內嵌密碼／6 位數 2FA 驗證卡與實時下載進度條）、6 項即按即存 iOS 滑動開關（`original + adjusted` 雙版本、iOS 16+ 共享圖庫、個人 Album 硬連結、新相自動回推、改相新舊並存、刪相半自動審批）及傳統共享相簿卡片牆；
+  - **Google Photos 頁**：重構為帳號授權與備份進度狀態卡 + 大尺寸官方 Picker 揀相匯入英雄卡；OAuth 憑證設定收納為 **「3 步設定精靈」滑出抽屜**（含一鍵複製 Redirect URI）；
+  - **系統設定滑出抽屜**：將目錄授權晶片、全局同步排程、18680 端口 PIN 碼、iCloud 高級參數、Phase 2 外部 Agent Token 及 `icloudpd` 日誌整合進右側分段滑出抽屜，徹底移除舊版長表單。
+- **飛牛 fnOS 統一網關 (`app.sock`) 雙監聽整合**：
+  - 後端同時監聽 Unix Domain Socket (`${TRIM_APPDEST}/app.sock`, 前綴 `/app/fn-photo-bridge`) 與 `18680` 獨立 TCP 端口後備；
+  - 飛牛桌面圖示改以原生 `iframe` 經統一網關直接開啟，自動複用飛牛系統登入態（免重複輸入 PIN，支援飛牛 HTTPS 外網域名安全訪問），頂部與設定抽屜自動顯示當前飛牛登入身份。
+- **新增批次忽略接口與佇列篩選強化**：
+  - 新增 `POST /api/icloud/deletions/dismiss`（支援單張 `del_id` 或批次 `del_ids`）；
+  - `GET /api/icloud-queue` 新增 `del_status=actionable`（一次過拉取 `pending_approval + failed` 待處理項目，並於頂部返回各狀態統計 `delete_counts`）；
+  - `POST /api/icloud/discover-libraries` 升級為優先透過已就緒之 CloudKit Session 直連 `zones/list` 秒速偵測 `PrimarySync` 與 `SharedSync` 共享圖庫（零子進程冷啟動開銷）。
+
+### Security & Frozen Contract
+- **嚴格網關與端口雙軌鑑權隔離**：統一網關入口對所有狀態變更操作（`POST /api/*` 及 `/icloud-webui*`）強制要求 `X-Trim-Isadmin: true`（非管理員返回 `403 Forbidden`）；獨立 `18680` TCP 端口絕不信任任何偽造之 `X-Trim-*` Header，繼續執行 PIN / HMAC Cookie 與暴力破解鎖定保護。
+- **API 與 SQLite 規格正式凍結 (`docs/API_AND_DB_SPEC_V05.md` + `tests/test_v050_api_contract.py`)**：建立零內部 `photobridge.*` import 之純黑盒進程級契約測試套件（涵蓋雙通道 HTTP/Unix Socket 鑑權、模擬 Apple CloudKit / 共享相簿 / Google OAuth + Picker 伺服器及全部 17 項安全不變量），作為後續 `v0.6.0`–`v1.0.0` Rust 引擎 100% 兼容驗收基準。
+
+---
+
 ## [0.4.1] - 2026-12-26
 
 ### Fixed & Improved
